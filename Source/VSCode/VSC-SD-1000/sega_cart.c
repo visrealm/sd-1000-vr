@@ -99,12 +99,12 @@ static uint32_t core1_stack[64];
 int cart_error;
 
 // core 1
-static volatile uint32_t __not_in_flash("cart") c1_cmd;     // 0 serve, 1 park, 2 restart
+static volatile uint32_t __not_in_flash("cart") c1_cmd;     // while parked: 1 stay, 2 restart
 static volatile uint32_t __not_in_flash("cart") c1_parked;
 static volatile uint32_t __not_in_flash("cart") map_mask;   // 0 = flat, else page mask
+static volatile uint32_t __not_in_flash("cart") map_flash;  // some pages are in the flash
 // a page: its address in RAM, or (bit 0 set) a table of 32 flash addresses, one per 512 bytes
 static uintptr_t __not_in_flash("cart") map_page[MAX_PAGES];
-static volatile uintptr_t __not_in_flash("cart") map_slot[3];
 
 static void svc_enter(void);
 static void svc_leave(void);
@@ -137,33 +137,40 @@ void error(int numblink){
  Every read is answered by putting the byte on the bus and holding it until the
  console ends the read.
 
- Parking: to change what is in ROM[] under a running console, core 0 sets
- c1_cmd = 1. Core 1 then stops looking at ROM[] and feeds the Z80 its own
- program, one byte per read whatever the address: interrupts off, sound off,
- screen blanked, then NOPs for as long as it takes. Writes are ignored. With
- c1_cmd = 2 it feeds a jump to 0 and goes back to serving, so the new contents
- start from their first byte. (A Z80 stopped in HALT with interrupts off cannot
- be parked: the cartridge port has no reset line.)
+ As on PiCOLECO-VR, core 1 runs one small loop made for what is being served
+ (flat 64k, or the Sega mapper with every page in RAM, or with pages in the
+ flash), chosen once when it starts: the SC-3000 gives an opcode fetch no wait
+ state, so nothing else may be done between MREQ and the data.
+
+ Parking: to change what is in ROM[] under a running console, core 0 resets
+ core 1 and starts it in core1_park(), which feeds the Z80 its own program,
+ whatever the address: interrupts off, sound off, screen blanked, then DI for
+ as long as it takes. Writes are ignored. With c1_cmd = 2 it feeds a jump to 0
+ and goes into the serving loop, so the new contents start from their first
+ byte. (A Z80 stopped in HALT with interrupts off cannot be parked: the
+ cartridge port has no reset line.)
 */
 #pragma GCC push_options
 #pragma GCC optimize ("O3")
 
-// one byte for the next read cycle; false if c1_cmd changed from 'while_cmd' first
-static inline bool feed(uint32_t v, uint32_t while_cmd) {
+// Wait for the next memory read and return its address; -1 if c1_cmd
+// changed from 'while_cmd' first. The caller then calls drive().
+static inline int32_t next_read(uint32_t while_cmd) {
 	while (!(gpio_get_all() & MEMR_PIN_MASK))
-		if (c1_cmd != while_cmd) return false;
+		if (c1_cmd != while_cmd) return -1;
 	while (gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK))
-		if (c1_cmd != while_cmd) return false;
+		if (c1_cmd != while_cmd) return -1;
+	return gpio_get_all() & BUS_PIN_MASK;
+}
+static inline void drive(uint32_t v) {
 	gpio_put_masked(DATA_PIN_MASK, v << 16);
 	SET_DATA_MODE_OUT;
 	while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
 	SET_DATA_MODE_IN;
-	return true;
 }
 
+// Fed once the Z80 is seen executing the DIs: reads from consecutive addresses.
 static uint8_t __not_in_flash("cart") park_seq[] = {
-	0, 0, 0, 0,                 // fall into step with the instruction stream
-	0xF3,                       // DI
 	0x3E, 0x9F, 0xD3, 0x7F,     // sound: all four channels off
 	0x3E, 0xBF, 0xD3, 0x7F,
 	0x3E, 0xDF, 0xD3, 0x7F,
@@ -172,85 +179,149 @@ static uint8_t __not_in_flash("cart") park_seq[] = {
 	0x3E, 0x80, 0xD3, 0xBF,     // R1 = $80: 16k, blank, no interrupt
 	0x3E, 0x81, 0xD3, 0xBF,
 };
-static uint8_t __not_in_flash("cart") go_seq[] = { 0, 0xF3, 0xC3, 0, 0 };   // DI / JP 0
 
-static void __not_in_flash_func(core1_serve)(void) {
+// Park: every read gets DI. A Z80 in HALT re-reads one address and ignores
+// what it gets until an interrupt, which then lands on a DI too. Only once
+// 8 reads in a row come from consecutive addresses is it really executing
+// them, with interrupts off; then the setup sequence goes in, every byte
+// checked the same way (start over if the stream breaks), then DI for ever.
+static void __not_in_flash_func(park_loop)(void) {
+	uint32_t prev = ~0u, run = 0, i = 0;
+	int32_t a;
+	while ((a = next_read(1)) >= 0) {
+		uint32_t v;
+		if ((uint32_t)a != ((prev + 1) & 0xFFFF)) { run = 0; if (i < sizeof(park_seq)) i = 0; }
+		prev = a;
+		if (run < 8) { v = 0xF3; run++; }
+		else if (i < sizeof(park_seq)) v = park_seq[i++];
+		else { v = 0xF3; c1_parked = 1; }
+		drive(v);
+	}
+}
+
+// Leave the park: the next instruction fetched becomes JP 0.
+static void __not_in_flash_func(go_loop)(void) {
+	uint32_t prev = ~0u, k = 0;
+	int32_t a;
+	while (k < 3 && (a = next_read(2)) >= 0) {
+		if (k && (uint32_t)a != ((prev + 1) & 0xFFFF)) k = 0;
+		prev = a;
+		drive(k ? 0x00 : 0xC3);
+		k++;
+	}
+}
+
+// Flat: ROM[] is the whole 64k, ROM and RAM.
+static void __not_in_flash_func(serve_flat)(void) {
 	uint32_t pins, addr;
-	uint32_t pre_addr = ~0u, pre_val = 0;   // byte fetched ahead for a mapper ROM
-
-	gpio_set_dir_in_masked(BUS_PIN_MASK | MEMR_PIN_MASK | MEMW_PIN_MASK | MREQ_PIN_MASK);
-	SET_DATA_MODE_IN;
-
 	while (1) {
-		if (c1_cmd) {
-			unsigned i = 0;
-			while (c1_cmd == 1) {
-				if (feed(i < sizeof(park_seq) ? park_seq[i] : 0, 1) && i < sizeof(park_seq) + 8) i++;
-				if (i >= sizeof(park_seq) + 8) c1_parked = 1;
-			}
-			if (c1_cmd == 2) {
-				for (i = 0; i < sizeof(go_seq); i++)
-					if (!feed(go_seq[i], 2)) break;
-				pre_addr = ~0u;
-				c1_parked = 0;
-				c1_cmd = 0;
-			}
-			continue;
+		while ((pins = gpio_get_all()) & MREQ_PIN_MASK);
+		addr = pins & BUS_PIN_MASK;
+		if (!(pins & MEMR_PIN_MASK)) {
+			gpio_put_masked(DATA_PIN_MASK, ROM[addr] << 16);
+			SET_DATA_MODE_OUT;
+			while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
+			SET_DATA_MODE_IN;
+		} else if (!(pins & MEMW_PIN_MASK)) {
+			ROM[addr] = (gpio_get_all() & DATA_PIN_MASK) >> 16;
+			while (!(gpio_get_all() & MEMW_PIN_MASK));
 		}
+	}
+}
 
-		// Wait for MREQ. A mapper ROM may have pages in the flash, slow to
-		// read: the address is on the bus before MREQ falls, so fetch the byte
-		// as soon as the address has settled.
-		uint32_t mask = map_mask;
-		while ((pins = gpio_get_all()) & MREQ_PIN_MASK) {
-			if (c1_cmd) break;
-			if (mask) {
-				uint32_t a = pins & BUS_PIN_MASK;
-				if (a != pre_addr && a >= 0x400 && a < RAM_AT
-				    && (gpio_get_all() & (BUS_PIN_MASK | MREQ_PIN_MASK)) == (a | MREQ_PIN_MASK)) {
-					uintptr_t e = map_slot[a >> 14];
-					uint32_t o = a & (PAGE - 1);
-					pre_val = (e & 1) ? ((const uint8_t **)(e - 1))[o >> 9][o & 511] : ((const uint8_t *)e)[o];
-					pre_addr = a;
+// Sega mapper, every page in RAM: slot = address of the 16k page it shows,
+// minus the slot's own base, so that a read is slot[addr >> 14][addr].
+static void __not_in_flash_func(serve_mapper)(void) {
+	const uint8_t *slot[4];
+	uint32_t pins, addr, mask = map_mask;
+	for (int i = 0; i < 3; i++) slot[i] = (const uint8_t *)map_page[i] - i * PAGE;
+	slot[3] = ROM;                  // $C000-$FFFF: RAM, at ROM[$C000]
+	while (1) {
+		while ((pins = gpio_get_all()) & MREQ_PIN_MASK);
+		addr = pins & BUS_PIN_MASK;
+		if (!(pins & MEMR_PIN_MASK)) {
+			gpio_put_masked(DATA_PIN_MASK, slot[addr >> 14][addr] << 16);
+			SET_DATA_MODE_OUT;
+			while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
+			SET_DATA_MODE_IN;
+		} else if (!(pins & MEMW_PIN_MASK)) {
+			uint32_t v = (gpio_get_all() & DATA_PIN_MASK) >> 16;
+			if (addr >= RAM_AT) {
+				ROM[addr] = v;
+				if (addr >= 0xFFFD) {
+					uint32_t n = addr - 0xFFFD;
+					slot[n] = (const uint8_t *)map_page[v & mask] - n * PAGE;
 				}
 			}
+			while (!(gpio_get_all() & MEMW_PIN_MASK));
 		}
-		if (c1_cmd) continue;
+	}
+}
 
-		pins = gpio_get_all();      // the address again, now that MREQ is low
+// Sega mapper with pages in the flash: slow to read, so the byte is fetched as
+// soon as the address has settled, before MREQ falls.
+static void __not_in_flash_func(serve_mapper_flash)(void) {
+	uintptr_t slot[3];
+	uint32_t pins, addr, mask = map_mask, pre_addr = ~0u, pre_val = 0;
+	for (int i = 0; i < 3; i++) slot[i] = map_page[i];
+	while (1) {
+		while ((pins = gpio_get_all()) & MREQ_PIN_MASK) {
+			uint32_t a = pins & BUS_PIN_MASK;
+			if (a != pre_addr && a < RAM_AT && (slot[a >> 14] & 1)
+			    && (gpio_get_all() & (BUS_PIN_MASK | MREQ_PIN_MASK)) == (a | MREQ_PIN_MASK)) {
+				uint32_t o = a & (PAGE - 1);
+				pre_val = ((const uint8_t **)(slot[a >> 14] - 1))[o >> 9][o & 511];
+				pre_addr = a;
+			}
+		}
 		addr = pins & BUS_PIN_MASK;
-
 		if (!(pins & MEMR_PIN_MASK)) {
 			uint32_t d;
-			if (!mask || addr >= RAM_AT || addr < 0x400) d = ROM[addr];
-			else if (addr == pre_addr) d = pre_val;
+			if (addr >= RAM_AT) d = ROM[addr];
 			else {
-				uintptr_t e = map_slot[addr >> 14];
+				uintptr_t e = slot[addr >> 14];
 				uint32_t o = addr & (PAGE - 1);
-				d = (e & 1) ? ((const uint8_t **)(e - 1))[o >> 9][o & 511] : ((const uint8_t *)e)[o];
+				if (!(e & 1)) d = ((const uint8_t *)e)[o];
+				else if (addr == pre_addr) d = pre_val;
+				else d = ((const uint8_t **)(e - 1))[o >> 9][o & 511];
 			}
 			gpio_put_masked(DATA_PIN_MASK, d << 16);
 			SET_DATA_MODE_OUT;
 			while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
 			SET_DATA_MODE_IN;
-		}
-		else if (!(pins & MEMW_PIN_MASK)) {
+		} else if (!(pins & MEMW_PIN_MASK)) {
 			uint32_t v = (gpio_get_all() & DATA_PIN_MASK) >> 16;
-			if (!mask || addr >= RAM_AT) ROM[addr] = v;
-			if (mask && addr >= 0xFFFD) { map_slot[addr - 0xFFFD] = map_page[v & mask]; pre_addr = ~0u; }
+			if (addr >= RAM_AT) {
+				ROM[addr] = v;
+				if (addr >= 0xFFFD) { slot[addr - 0xFFFD] = map_page[v & mask]; pre_addr = ~0u; }
+			}
 			while (!(gpio_get_all() & MEMW_PIN_MASK));
 		}
 	}
 }
+
+// core 1's entry: park the console, and on c1_cmd = 2 restart it into ROM[].
+static void __not_in_flash_func(core1_park)(void) {
+	gpio_set_dir_in_masked(BUS_PIN_MASK | MEMR_PIN_MASK | MEMW_PIN_MASK | MREQ_PIN_MASK);
+	SET_DATA_MODE_IN;
+	park_loop();
+	go_loop();
+	c1_parked = 0;
+	c1_cmd = 0;
+	if (!map_mask) serve_flat();
+	else if (map_flash) serve_mapper_flash();
+	else serve_mapper();
+}
 #pragma GCC pop_options
 
-static void core1_main(void) {
-	core1_serve();
+static void core1_stop(void) {
+	multicore_reset_core1();
+	SET_DATA_MODE_IN;
 }
 
 static void core1_start(void) {
 	for (unsigned i=0; i<sizeof(core1_stack)/4; i++) core1_stack[i] = 0xA5A5A5A5;
-	multicore_launch_core1_with_stack(core1_main, core1_stack, sizeof(core1_stack));
+	multicore_launch_core1_with_stack(core1_park, core1_stack, sizeof(core1_stack));
 }
 
 unsigned cart_core1_stack_free(void) {
@@ -269,7 +340,10 @@ static bool console_seen(void) {
 
 // Stop the console in core 1's own program. False if it was not seen to get there.
 static bool cart_park(void) {
+	core1_stop();
+	c1_parked = 0;
 	c1_cmd = 1;
+	core1_start();
 	absolute_time_t t = make_timeout_time_ms(100);
 	while (!c1_parked && !time_reached(t));
 	last_park = c1_parked;
@@ -525,7 +599,7 @@ static void mapper_setup(uint32_t size, uint32_t n_ram, uintptr_t *flash_tbl) {
 		else if (p < n_ram) map_page[i] = (uintptr_t)(ROM + FLAT_SIZE + (p - 3) * PAGE);
 		else map_page[i] = (uintptr_t)(flash_tbl + (p - n_ram) * 32) | 1;
 	}
-	for (int i = 0; i < 3; i++) map_slot[i] = map_page[i];
+	map_flash = n_ram < have;
 	map_mask = pages - 1;
 	rom_mapper = 1;
 }
@@ -564,7 +638,6 @@ int cart_restart(void) {
 		cart_park();
 		if (rom_mapper) {
 			memset(ROM + RAM_AT, 0, FLAT_SIZE - RAM_AT);
-			for (int i = 0; i < 3; i++) map_slot[i] = map_page[i];
 		}
 		return cart_unpark() ? 0 : 1;
 	}
@@ -679,6 +752,8 @@ void cart_init(void)
 	gpio_put(DSRAM_PIN, true);
 
 	// the console is fed the parking program until the menu is ready for it
+	core1_stop();               // (left over from before a soft reset)
+	c1_parked = 0;
 	c1_cmd = 1;
 	core1_start();
 	svc_enter();
@@ -701,8 +776,7 @@ void cart_task(void)
 	// console switched off while USB keeps us alive
 	if (console_seen()) seen = get_absolute_time();
 	else if (absolute_time_diff_us(seen, get_absolute_time()) > 200000) {
-		c1_cmd = 1;
-		c1_parked = 0;
+		cart_park();
 		cart_state = CART_NOCONSOLE;
 		flash_fast(false);
 		svc_leave();
