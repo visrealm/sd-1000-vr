@@ -3,19 +3,28 @@
 //
 //  SEGA SC-3000 - SG-1000  multicart based on Raspberry Pico board -
 //
-//  More info on https://github.com/aotta/ 
+//  More info on https://github.com/aotta/
 //
 //   parts of code are directly from the A8PicoCart project by Robin Edwards 2023
-//  
-//   Needs to be a release NOT debug build for the cartridge emulation to work
-// 
-//   Edit myboard.h depending on the type of flash memory on the pico clone//
 //
-//   v. 1.0 2024-03-26 : Initial version for Pi Pico 
-//   v. 1.01 2026-07-2 : Fix for Ninja Princess & Golgo 13
+//   SD-1000-VR: the memory layout, USB command port and hot-plug drive of
+//   PiCOLECO-VR, with the SD-1000 bus (A0-A15, /MEMR, /MEMW, /MREQ) under it.
 //
+//  Memory
+//  ------
+//  ROM[]  is the whole 256k of main RAM.
+//         Flat (the menu, ROMs up to 64k): ROM[0..0xFFFF] is the console's
+//         address space, ROM and RAM alike, as in the original firmware.
+//         Sega mapper (ROMs over 64k): pages 0-2 at ROM[0], the console's RAM at
+//         ROM[0xC000], pages 3.. from ROM[0x10000] up. What does not fit (ROMs
+//         over 240k) is read from where it lies in the flash, 16k page by page,
+//         through tables of flash addresses kept at the very top of ROM[]
+//         (the method of mvancopp1's PiCOLECO fork).
+//  SVC    variables ("service zone") overlay the top 104k of ROM[]: the flash
+//         FS map, the directory listing. svc_enter() brings the zone to life,
+//         svc_leave() must be called before a ROM is loaded over it.
+//  Everything else (USB, stacks, the serving loop) lives in the 8k of scratch RAM.
 */
-
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,432 +34,261 @@
 #include "pico/platform.h"
 #include "pico/stdlib.h"
 #include "hardware/vreg.h"
-#include "pico/divider.h"
+#include "hardware/clocks.h"
 #include "hardware/flash.h"
 #include "hardware/sync.h"
-#include "hardware/clocks.h"
+#include "hardware/structs/timer.h"
 #include "hardware/structs/ssi.h"
 #include "hardware/structs/xip_ctrl.h"
-#include "flash_fs.h"
-
-
 #include "rom.h"
-
 #include "tusb.h"
 #include "ff.h"
 #include "fatfs_disk.h"
+#include "flash_fs.h"
+#include "cart.h"
 
-// Pico pin usage definitions
-
-#define A0_PIN    0
-#define A1_PIN    1
-#define A2_PIN    2
-#define A3_PIN    3
-#define A4_PIN    4
-#define A5_PIN    5
-#define A6_PIN    6
-#define A7_PIN    7
-#define A8_PIN    8
-#define A9_PIN    9
-#define A10_PIN  10
-#define A11_PIN  11
-#define A12_PIN  12
-#define A13_PIN  13
-#define A14_PIN  14
-#define A15_PIN  15
-#define D0_PIN   16
-#define D1_PIN   17
-#define D2_PIN   18
-#define D3_PIN   19
-#define D4_PIN   20
-#define D5_PIN   21
-#define D6_PIN   22
-#define D7_PIN   23
-#define MEMR_PIN  24
-#define MEMW_PIN  25
-#define MREQ_PIN  26
+// Pico pin usage: GPIO0-15 = A0-A15, GPIO16-23 = D0-D7
+#define MEMR_PIN    24
+#define MEMW_PIN    25
+#define MREQ_PIN    26
 #define CEROM2_PIN  27
-#define DSRAM_PIN  28 
-#define IOR_PIN  29 
-#define DOUTE_PIN 30 
+#define DSRAM_PIN   28
+#define IOR_PIN     29
 
-
-// Pico pin usage masks
-
-#define A0_PIN_MASK     0x00000001L
-#define A1_PIN_MASK     0x00000002L
-#define A2_PIN_MASK     0x00000004L
-#define A3_PIN_MASK     0x00000008L
-#define A4_PIN_MASK     0x00000010L
-#define A5_PIN_MASK     0x00000020L
-#define A6_PIN_MASK     0x00000040L
-#define A7_PIN_MASK     0x00000080L
-#define A8_PIN_MASK     0x00000100L
-#define A9_PIN_MASK     0x00000200L
-#define A10_PIN_MASK    0x00000400L
-#define A11_PIN_MASK    0x00000800L
-#define A12_PIN_MASK    0x00001000L
-#define A13_PIN_MASK    0x00002000L
-#define A14_PIN_MASK    0x00004000L
-#define A15_PIN_MASK    0x00008000L
-#define D0_PIN_MASK     0x00010000L
-#define D1_PIN_MASK     0x00020000L
-#define D2_PIN_MASK     0x00040000L
-#define D3_PIN_MASK     0x00080000L
-#define D4_PIN_MASK     0x00100000L
-#define D5_PIN_MASK     0x00200000L  // gpio 21
-#define D6_PIN_MASK     0x00400000L
-#define D7_PIN_MASK     0x00800000L
-
-#define MEMR_PIN_MASK   0x01000000L //gpio 24
+#define MEMR_PIN_MASK   0x01000000L
 #define MEMW_PIN_MASK   0x02000000L
-#define MREQ_PIN_MASK   0x04000000L  //gpio 26
+#define MREQ_PIN_MASK   0x04000000L
 #define CEROM2_PIN_MASK 0x08000000L
-#define DSRAM_PIN_MASK  0x10000000L
-#define IOR_PIN_MASK    0x20000000L
-#define DOUTE_PIN_MASK  0x40000000L
-
-// Aggregate Pico pin usage masks
-#define ALL_GPIO_MASK  	0x3FFFFFFFL
+#define ALL_GPIO_MASK   0x3FFFFFFFL
 #define BUS_PIN_MASK    0x0000FFFFL
 #define DATA_PIN_MASK   0x00FF0000L
-#define FLAG_MASK       0x6F000000L
-#define ROM_MASK ( MREQ_PIN_MASK  ) 
-#define ALWAYS_IN_MASK  (BUS_PIN_MASK | FLAG_MASK)
-#define ALWAYS_OUT_MASK (DATA_PIN_MASK | DOUTE_PIN_MASK)
 
 #define SET_DATA_MODE_OUT   gpio_set_dir_out_masked(DATA_PIN_MASK)
 #define SET_DATA_MODE_IN    gpio_set_dir_in_masked(DATA_PIN_MASK)
-// We're going to erase and reprogram a region 256k from the start of flash.
-// Once done, we can access this at XIP_BASE + 256k.
 
+#define SVC_BSS __attribute__((section(".svc_bss")))
+extern char __svc_start__[], __svc_end__[];
+extern char __svc_code_start__[], __svc_code_end__[], __svc_code_source__[];
 
-char RBLo,RBHi;
-#define BINLENGTH  65536L
-unsigned char ROM[BINLENGTH];
-// Directory entries in the menu, then the ROM being loaded. A ROM over 64K is
-// served through the Sega mapper (16K pages, registers at $FFFD-$FFFF): pages
-// 0-2 sit in ROM[0..0xBFFF], the rest stay here, RAM is ROM[0xC000..].
-#define MAPLENGTH  (128*1024L)
-#define IMGLENGTH  (MAPLENGTH - 0xC000)
-unsigned char files[IMGLENGTH] = {0};
-// Past MAPLENGTH a ROM runs from where it lies in the flash (the method of
-// mvancopp1's PiCOLECO fork): map_tbl has an address for every 512 bytes of the
-// file, in RAM for the first MAPLENGTH and in the flash, read past the XIP cache
-// with the flash clock raised to 120 MHz, for the rest.
-#define MAPMAX     (1024*1024L)
-static const unsigned char *map_tbl[MAPMAX / 512];
-static volatile uint32_t __not_in_flash("map") map_mask;   // 0 = flat 64K, else page mask
-static const unsigned char ** volatile __not_in_flash("map") map_slot[3];
-static bool map_flash;   // some pages are in the flash
-static volatile uint32_t __not_in_flash("map") boot_inject;   // core 1: 1 = feed NOPs, 2 = restart the console
-unsigned char nomefiles[32*25] = {0};
-char curPath[256] = "";
-char path[256];
-int fileda=0,filea=0;
-volatile char cmd=0;
-char errorBuf[40];
-bool cmd_executing=false;
-volatile bool in_menu = true;
+#define FLAT_SIZE   0x10000         // the console's address space
+#define RAM_AT      0xC000          // console RAM while a mapper ROM runs
+#define PAGE        0x4000
+#define MAX_PAGES   64              // 1M
+#define ROM_MAX     (MAX_PAGES * PAGE)
 
+typedef struct {
+	char isDir;
+	char long_filename[32];
+} DIR_ENTRY;
+#define MAX_ENTRIES 255
 
-/*
- Theory of Operation
- -------------------
- sega sends command to mcu on cart by writing to 50000 (CMD), 50001 (parameter) and menu (50002-50641) 
- sega must be running from RAM when it sends a command, since the mcu on the cart will
- go away at that point. Sega polls 50001 until it reads $1.
-*/
+SVC_BSS static DIR_ENTRY files[MAX_ENTRIES];
+SVC_BSS static char curPath[256];
+SVC_BSS static char path[300];
+SVC_BSS static FATFS menu_fs;
+SVC_BSS static DIR menu_dir;
+SVC_BSS static FILINFO fno;
+SVC_BSS static int fileda, filea, num_dir_entries;
 
-void __not_in_flash_func(core1_main()) {
-    uint32_t addr;
-    char dataWrite = 0;
-    uint32_t pins;
-    uint32_t pre_addr = ~0u, pre_val = 0;   // byte fetched ahead for a mapper ROM
+static volatile int cart_state = CART_NOCONSOLE;
+static bool svc_active;
+static int romsize, rom_mapper;         // mapper: 0 flat, 1 Sega
+static bool flash_is_fast;
+static uint8_t last_park, last_boot;
+static uint32_t core1_stack[64];
+int cart_error;
 
-    multicore_lockout_victim_init();
-	
-    gpio_set_dir_in_masked(ALWAYS_IN_MASK);
-    SET_DATA_MODE_IN;
-   
-    while (1)
-  {
-    // Wait for MREQ. A mapper ROM may have pages in the flash, too slow to read
-    // after MREQ falls on an opcode fetch: the address is on the bus before
-    // that, so fetch the byte as soon as the address has settled.
-    while (((pins = gpio_get_all()) & MREQ_PIN_MASK) ) {
-        uint32_t a = pins & BUS_PIN_MASK;
-        if (map_mask && a != pre_addr && a >= 0x400 && a < 0xC000
-            && (gpio_get_all() & (BUS_PIN_MASK | MREQ_PIN_MASK)) == (a | MREQ_PIN_MASK)) {
-            pre_val = map_slot[a >> 14][(a & 0x3FFF) >> 9][a & 511];
-            pre_addr = a;
-        }
-    }
-   
-    pins = gpio_get_all();   // to keep for SG-1000 compatibility, we read the pins again after the wait for MREQ to go low
-	
-    addr = pins & BUS_PIN_MASK;
+// core 1
+static volatile uint32_t __not_in_flash("cart") c1_cmd;     // 0 serve, 1 park, 2 restart
+static volatile uint32_t __not_in_flash("cart") c1_parked;
+static volatile uint32_t __not_in_flash("cart") map_mask;   // 0 = flat, else page mask
+// a page: its address in RAM, or (bit 0 set) a table of 32 flash addresses, one per 512 bytes
+static uintptr_t __not_in_flash("cart") map_page[MAX_PAGES];
+static volatile uintptr_t __not_in_flash("cart") map_slot[3];
 
-    if (!(pins & MEMR_PIN_MASK)) {
-		if (map_mask && addr >= 0x400 && addr < 0xC000) {
-			// a page may be in the flash and slow to read: fetch first, then drive
-			// the bus and hold it until the console ends the read
-			uint32_t d = addr == pre_addr ? pre_val : map_slot[addr >> 14][(addr & 0x3FFF) >> 9][addr & 511];
-			gpio_put_masked(DATA_PIN_MASK, d << 16);
-			SET_DATA_MODE_OUT;
-			while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
-			SET_DATA_MODE_IN;
-			continue;
-		}
-		// drive the byte and hold it until the console ends the read (the original
-		// pulsed it once per pass of this loop, which only works if the loop is fast)
-		gpio_put_masked(DATA_PIN_MASK, ROM[addr] << 16);
-        SET_DATA_MODE_OUT;
-		while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
-        
-        // Sync: wait end of read from CPU Z80
-        //while (!(gpio_get_all() & MEMR_PIN_MASK));  // removed for compatibility with Mark III
-        SET_DATA_MODE_IN;
-    } 
-    else if (!(pins & MEMW_PIN_MASK)) {        
-		if ((1)) { //little delay to fix Golgo 13 & Ninja Princess
-	    	dataWrite = ((gpio_get_all() & DATA_PIN_MASK) >> 16);
-        	if (addr >= 0xC000 || !map_mask) ROM[addr] = dataWrite;
-			if (addr >= 0xFFFD && map_mask)
-				{ map_slot[addr - 0xFFFD] = map_tbl + ((dataWrite & map_mask) << 5); pre_addr = ~0u; }
-        	// Sync: wait end of write from CPU Z80
-			while (!(gpio_get_all() & MEMW_PIN_MASK)); 
-		}
-	}
-  }
-
-}
-
-
-////////////////////////////////////////////////////////////////////////////////////
-//                     MENU Reset
-////////////////////////////////////////////////////////////////////////////////////    
-
-void reset() {
-  multicore_lockout_start_blocking();	
-
- while (!(gpio_get_all() & MEMR_PIN_MASK));
-  SET_DATA_MODE_OUT;
-  gpio_put_masked(DATA_PIN_MASK,0xc7<<16);
-  while (!(gpio_get_all() & MEMR_PIN_MASK));
-  SET_DATA_MODE_IN;
-
-   while (!(gpio_get_all() & MEMR_PIN_MASK));
-  SET_DATA_MODE_OUT;
-  gpio_put_masked(DATA_PIN_MASK,0xc7<<16);
-  while (!(gpio_get_all() & MEMR_PIN_MASK));
-  SET_DATA_MODE_IN;
-  multicore_lockout_end_blocking();
-
-  
-   while (!(gpio_get_all() & MEMR_PIN_MASK));
-  SET_DATA_MODE_OUT;
-  gpio_put_masked(DATA_PIN_MASK,0xc7<<16);
-  while (!(gpio_get_all() & MEMR_PIN_MASK));
-  SET_DATA_MODE_IN;
-}       
-
-
+static void svc_enter(void);
+static void svc_leave(void);
 
 ////////////////////////////////////////////////////////////////////////////////////
 //                     Error(N)
 ////////////////////////////////////////////////////////////////////////////////////
 void error(int numblink){
-  while(1){
-	gpio_set_dir(25,GPIO_OUT);
-    
-    for(int i=0;i<numblink;i++) {
-      gpio_put(25,true);
-      sleep_ms(600);
-      gpio_put(25,false);
-      sleep_ms(500);
-    }
-  sleep_ms(2000);
-  }
+	gpio_set_dir(PICO_DEFAULT_LED_PIN,GPIO_OUT);
+	cart_state = CART_ERROR;
+	cart_error = numblink;
+	while(1){
+		// never returns, but USB stays alive so that the PC can still see what
+		// happened and reboot the cart ("reboot" / "bootsel")
+		for(int i=0;i<numblink;i++) {
+			gpio_put(PICO_DEFAULT_LED_PIN,true);
+			usb_sleep_ms(600);
+			gpio_put(PICO_DEFAULT_LED_PIN,false);
+			usb_sleep_ms(500);
+		}
+		usb_sleep_ms(2000);
+		usb_cmd_task();
+	}
 }
+
 ////////////////////////////////////////////////////////////////////////////////////
+//                     core 1: the console's bus
+////////////////////////////////////////////////////////////////////////////////////
+/*
+ Every read is answered by putting the byte on the bus and holding it until the
+ console ends the read.
 
-typedef struct {
-	char isDir;
-	char filename[13];
-	char long_filename[32];
-	char full_path[210];
-} DIR_ENTRY;	// 256 bytes = 256 entries in 64k
+ Parking: to change what is in ROM[] under a running console, core 0 sets
+ c1_cmd = 1. Core 1 then stops looking at ROM[] and feeds the Z80 its own
+ program, one byte per read whatever the address: interrupts off, sound off,
+ screen blanked, then NOPs for as long as it takes. Writes are ignored. With
+ c1_cmd = 2 it feeds a jump to 0 and goes back to serving, so the new contents
+ start from their first byte. (A Z80 stopped in HALT with interrupts off cannot
+ be parked: the cartridge port has no reset line.)
+*/
+#pragma GCC push_options
+#pragma GCC optimize ("O3")
 
-int num_dir_entries = 0; // how many entries in the current directory
-
-int entry_compare(const void* p1, const void* p2)
-{
-	DIR_ENTRY* e1 = (DIR_ENTRY*)p1;
-	DIR_ENTRY* e2 = (DIR_ENTRY*)p2;
-	if (e1->isDir && !e2->isDir) return -1;
-	else if (!e1->isDir && e2->isDir) return 1;
-	else return strcasecmp(e1->long_filename, e2->long_filename);
+// one byte for the next read cycle; false if c1_cmd changed from 'while_cmd' first
+static inline bool feed(uint32_t v, uint32_t while_cmd) {
+	while (!(gpio_get_all() & MEMR_PIN_MASK))
+		if (c1_cmd != while_cmd) return false;
+	while (gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK))
+		if (c1_cmd != while_cmd) return false;
+	gpio_put_masked(DATA_PIN_MASK, v << 16);
+	SET_DATA_MODE_OUT;
+	while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
+	SET_DATA_MODE_IN;
+	return true;
 }
 
-char *get_filename_ext(char *filename) {
-    char *dot = strrchr(filename, '.');
-    if(!dot || dot == filename) return "";
-    return dot + 1;
-}
+static uint8_t __not_in_flash("cart") park_seq[] = {
+	0, 0, 0, 0,                 // fall into step with the instruction stream
+	0xF3,                       // DI
+	0x3E, 0x9F, 0xD3, 0x7F,     // sound: all four channels off
+	0x3E, 0xBF, 0xD3, 0x7F,
+	0x3E, 0xDF, 0xD3, 0x7F,
+	0x3E, 0xFF, 0xD3, 0x7F,
+	0xDB, 0xBF,                 // IN A,($BF): VDP status, resets its control latch
+	0x3E, 0x80, 0xD3, 0xBF,     // R1 = $80: 16k, blank, no interrupt
+	0x3E, 0x81, 0xD3, 0xBF,
+};
+static uint8_t __not_in_flash("cart") go_seq[] = { 0, 0xF3, 0xC3, 0, 0 };   // DI / JP 0
 
-int is_valid_file(char *filename) {
-	char *ext = get_filename_ext(filename);
-	if (strcasecmp(ext, "BIN") == 0 || strcasecmp(ext, "ROM") == 0
-		|| strcasecmp(ext, "SMS") == 0 
-		|| strcasecmp(ext, "SG") == 0 || strcasecmp(ext, "SC") == 0)
-		return 1;
-	return 0;
-}
+static void __not_in_flash_func(core1_serve)(void) {
+	uint32_t pins, addr;
+	uint32_t pre_addr = ~0u, pre_val = 0;   // byte fetched ahead for a mapper ROM
 
-FILINFO fno;
-char search_fname[FF_LFN_BUF + 1];
+	gpio_set_dir_in_masked(BUS_PIN_MASK | MEMR_PIN_MASK | MEMW_PIN_MASK | MREQ_PIN_MASK);
+	SET_DATA_MODE_IN;
 
-// polyfill :-)
-char *stristr(const char *str, const char *strSearch) {
-    char *sors, *subs, *res = NULL;
-    if ((sors = strdup (str)) != NULL) {
-        if ((subs = strdup (strSearch)) != NULL) {
-            res = strstr (strlwr (sors), strlwr (subs));
-            if (res != NULL)
-                res = (char*)str + (res - sors);
-            free (subs);
-        }
-        free (sors);
-    }
-    return res;
-}
-
-int scan_files(char *path, char *search)
-{
-    FRESULT res;
-    DIR dir;
-    UINT i;
-
-	res = f_opendir(&dir, path);
-	if (res == FR_OK) {
-		for (;;) {
-			if (num_dir_entries == 255) break;
-			res = f_readdir(&dir, &fno);
-			if (res != FR_OK || fno.fname[0] == 0) break;
-			if (fno.fattrib & (AM_HID | AM_SYS)) continue;
-			if (fno.fattrib & AM_DIR) {
-				i = strlen(path);
-				strcat(path, "/");
-				if (fno.altname[0])	// no altname when lfn is 8.3
-					strcat(path, fno.altname);
-				else
-					strcat(path, fno.fname);
-				if (strlen(path) >= 210) continue;	// no more room for path in DIR_ENTRY
-				res = scan_files(path, search);
-				if (res != FR_OK) break;
-				path[i] = 0;
+	while (1) {
+		if (c1_cmd) {
+			unsigned i = 0;
+			while (c1_cmd == 1) {
+				if (feed(i < sizeof(park_seq) ? park_seq[i] : 0, 1) && i < sizeof(park_seq) + 8) i++;
+				if (i >= sizeof(park_seq) + 8) c1_parked = 1;
 			}
-			else if (is_valid_file(fno.fname))
-			{
-				char *match = stristr(fno.fname, search);
-				if (match) {
-					DIR_ENTRY *dst = (DIR_ENTRY *)&files[0];
-					dst += num_dir_entries;
-					// fill out a record
-					dst->isDir = (match == fno.fname) ? 1 : 0;	// use this for a "score"
-					strncpy(dst->long_filename, fno.fname, 31);
-					dst->long_filename[31] = 0;
-					// 8.3 name
-					if (fno.altname[0])
-						strcpy(dst->filename, fno.altname);
-					else {	// no altname when lfn is 8.3
-						strncpy(dst->filename, fno.fname, 12);
-						dst->filename[12] = 0;
-					}
-					// full path for search results
-					strcpy(dst->full_path, path);
+			if (c1_cmd == 2) {
+				for (i = 0; i < sizeof(go_seq); i++)
+					if (!feed(go_seq[i], 2)) break;
+				pre_addr = ~0u;
+				c1_parked = 0;
+				c1_cmd = 0;
+			}
+			continue;
+		}
 
-					num_dir_entries++;
+		// Wait for MREQ. A mapper ROM may have pages in the flash, slow to
+		// read: the address is on the bus before MREQ falls, so fetch the byte
+		// as soon as the address has settled.
+		uint32_t mask = map_mask;
+		while ((pins = gpio_get_all()) & MREQ_PIN_MASK) {
+			if (c1_cmd) break;
+			if (mask) {
+				uint32_t a = pins & BUS_PIN_MASK;
+				if (a != pre_addr && a >= 0x400 && a < RAM_AT
+				    && (gpio_get_all() & (BUS_PIN_MASK | MREQ_PIN_MASK)) == (a | MREQ_PIN_MASK)) {
+					uintptr_t e = map_slot[a >> 14];
+					uint32_t o = a & (PAGE - 1);
+					pre_val = (e & 1) ? ((const uint8_t **)(e - 1))[o >> 9][o & 511] : ((const uint8_t *)e)[o];
+					pre_addr = a;
 				}
 			}
 		}
-		f_closedir(&dir);
-	}
-	return res;
-}
+		if (c1_cmd) continue;
 
-int search_directory(char *path, char *search) {
-	char pathBuf[256];
-	strcpy(pathBuf, path);
-	num_dir_entries = 0;
-	int i;
-	FATFS FatFs;
-	if (f_mount(&FatFs, "", 1) == FR_OK) {
-		if (scan_files(pathBuf, search) == FR_OK) {
-			// sort by score, name
-			qsort((DIR_ENTRY *)&files[0], num_dir_entries, sizeof(DIR_ENTRY), entry_compare);
-			DIR_ENTRY *dst = (DIR_ENTRY *)&files[0];
-			// re-set the pointer back to 0
-			for (i=0; i<num_dir_entries; i++)
-				dst[i].isDir = 0;
-			return 1;
-		}
-	}
-	strcpy(errorBuf, "Problem searching flash");
-	return 0;
-}
+		pins = gpio_get_all();      // the address again, now that MREQ is low
+		addr = pins & BUS_PIN_MASK;
 
-int read_directory(char *path) {
-	int ret = 0;
-	num_dir_entries = 0;
-	DIR_ENTRY *dst = (DIR_ENTRY *)&files[0];
-
-    if (!fatfs_is_mounted())
-       mount_fatfs_disk();
-
-	FATFS FatFs;
-	if (f_mount(&FatFs, "", 1) == FR_OK) {
-		DIR dir;
-		if (f_opendir(&dir, path) == FR_OK) {
-			while (num_dir_entries < 255) {
-				if (f_readdir(&dir, &fno) != FR_OK || fno.fname[0] == 0)
-					break;
-				if (fno.fattrib & (AM_HID | AM_SYS))
-					continue;
-				dst->isDir = fno.fattrib & AM_DIR ? 1 : 0;
-				if (!dst->isDir)
-					if (!is_valid_file(fno.fname)) continue;
-				// copy file record to first ram block
-				// long file name
-				strncpy(dst->long_filename, fno.fname, 31);
-				dst->long_filename[31] = 0;
-				// 8.3 name
-				if (fno.altname[0])
-		            strcpy(dst->filename, fno.altname);
-				else {	// no altname when lfn is 8.3
-					strncpy(dst->filename, fno.fname, 12);
-					dst->filename[12] = 0;
-				}
-				dst->full_path[0] = 0; // path only for search results
-	            dst++;
-				num_dir_entries++;
+		if (!(pins & MEMR_PIN_MASK)) {
+			uint32_t d;
+			if (!mask || addr >= RAM_AT || addr < 0x400) d = ROM[addr];
+			else if (addr == pre_addr) d = pre_val;
+			else {
+				uintptr_t e = map_slot[addr >> 14];
+				uint32_t o = addr & (PAGE - 1);
+				d = (e & 1) ? ((const uint8_t **)(e - 1))[o >> 9][o & 511] : ((const uint8_t *)e)[o];
 			}
-			f_closedir(&dir);
+			gpio_put_masked(DATA_PIN_MASK, d << 16);
+			SET_DATA_MODE_OUT;
+			while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
+			SET_DATA_MODE_IN;
 		}
-		else
-			strcpy(errorBuf, "Can't read directory");
-		f_mount(0, "", 1);
-		qsort((DIR_ENTRY *)&files[0], num_dir_entries, sizeof(DIR_ENTRY), entry_compare);
-		ret = 1;
+		else if (!(pins & MEMW_PIN_MASK)) {
+			uint32_t v = (gpio_get_all() & DATA_PIN_MASK) >> 16;
+			if (!mask || addr >= RAM_AT) ROM[addr] = v;
+			if (mask && addr >= 0xFFFD) { map_slot[addr - 0xFFFD] = map_page[v & mask]; pre_addr = ~0u; }
+			while (!(gpio_get_all() & MEMW_PIN_MASK));
+		}
 	}
-	else
-		strcpy(errorBuf, "Can't read flash memory");
-	return ret;
+}
+#pragma GCC pop_options
+
+static void core1_main(void) {
+	core1_serve();
 }
 
+static void core1_start(void) {
+	for (unsigned i=0; i<sizeof(core1_stack)/4; i++) core1_stack[i] = 0xA5A5A5A5;
+	multicore_launch_core1_with_stack(core1_main, core1_stack, sizeof(core1_stack));
+}
 
-// Flash clock for pages served from the flash: 240 MHz system clock, flash at half of it.
+unsigned cart_core1_stack_free(void) {
+	unsigned i=0;
+	while (i<sizeof(core1_stack)/4 && core1_stack[i]==0xA5A5A5A5) i++;
+	return i*4;
+}
+
+// CEROM2 is high most of the time on a powered console, and low with the
+// console off (as is everything else).
+static bool console_seen(void) {
+	for (int i = 0; i < 200; i++)
+		if (gpio_get_all() & CEROM2_PIN_MASK) return true;
+	return false;
+}
+
+// Stop the console in core 1's own program. False if it was not seen to get there.
+static bool cart_park(void) {
+	c1_cmd = 1;
+	absolute_time_t t = make_timeout_time_ms(100);
+	while (!c1_parked && !time_reached(t));
+	last_park = c1_parked;
+	return c1_parked;
+}
+
+// Start what is in ROM[] from address 0.
+static bool cart_unpark(void) {
+	c1_cmd = 2;
+	absolute_time_t t = make_timeout_time_ms(100);
+	while (c1_cmd && !time_reached(t));
+	last_boot = !c1_cmd;
+	return !c1_cmd;
+}
+
+////////////////////////////////////////////////////////////////////////////////////
+//                     Flash clock
+////////////////////////////////////////////////////////////////////////////////////
+// Pages served from the flash need it fast: 240 MHz system clock, flash at half of it.
 static void __no_inline_not_in_flash_func(flash_clkdiv)(uint32_t div) {
 	uint32_t ints = save_and_disable_interrupts();
 	ssi_hw->ssienr = 0; ssi_hw->baudr = div; ssi_hw->rx_sample_dly = 1; ssi_hw->ssienr = 1;
@@ -459,290 +297,418 @@ static void __no_inline_not_in_flash_func(flash_clkdiv)(uint32_t div) {
 	restore_interrupts(ints);
 }
 
-static void flash_fast(void) {
-	set_sys_clock_khz(240000, false);
-	flash_clkdiv(2);
-}
-
-/* load file in  ROM */
-
-int load_file(char *filename) {
-	FATFS FatFs;
-	int car_file = 0;
-	UINT br, size = 0;
-
-	
-	if (f_mount(&FatFs, "", 1) != FR_OK) {
-		strcpy(errorBuf, "Can't read flash memory");
-		return 0;
+// (the console is parked whenever this is called)
+static void flash_fast(bool on) {
+	if (on == flash_is_fast) return;
+	if (on) {
+		set_sys_clock_khz(240000, false);
+		flash_clkdiv(2);
+	} else {
+		flash_clkdiv(PICO_FLASH_SPI_CLKDIV);
+		set_sys_clock_khz(250000, false);
 	}
-	FIL fil;
-	if (f_open(&fil, filename, FA_READ) != FR_OK) {
-		strcpy(errorBuf, "Can't open file");
-		goto cleanup;
-	}
-
-
-	// set a default error
-	strcpy(errorBuf, "Can't read file");
-
-	unsigned char *dst = &files[0];
-	int bytes_to_read = 64 * 1024;
-	memset(dst, 0, IMGLENGTH);
-	// read the file to SRAM
-	if (f_read(&fil, dst, bytes_to_read, &br) != FR_OK) {
-		goto closefile;
-	}
-	size += br;
-	if (f_size(&fil) > 64 * 1024) {
-		// mapper ROM: first three pages to their home, the rest follows here.
-		// The mapper goes on first, so the console cannot write over the pages
-		// while the rest of the file is read.
-		uint32_t romLen = f_size(&fil);
-		uint32_t pages = 4;
-		if (romLen > MAPMAX) romLen = MAPMAX;
-		while (pages * 16384 < romLen) pages <<= 1;
-		for (uint32_t i = 0; i < MAPMAX / 512; i++) {
-			uint32_t off = i * 512;
-			map_tbl[i] = off < 0xC000 ? ROM + off : off < MAPLENGTH ? files + (off - 0xC000) : ROM + 0xC000;
-		}
-		for (int i = 0; i < 3; i++) map_slot[i] = map_tbl + i * 32;
-		map_mask = pages - 1;
-		memcpy(ROM, dst, 0xC000);
-		memmove(dst, dst + 0xC000, 0x4000);
-		if (f_read(&fil, dst + 0x4000, IMGLENGTH - 0x4000, &br) != FR_OK)
-			goto closefile;
-		size += br;
-		for (uint32_t off = MAPLENGTH; off < romLen; off += 512) {
-			unsigned char b;
-			const uint8_t *at = 0;
-			if (f_lseek(&fil, off) == FR_OK && f_read(&fil, &b, 1, &br) == FR_OK && br == 1)
-				at = flash_fs_sector_xip(fil.sect);
-			if (!at) { size = 0; break; }
-			map_tbl[off >> 9] = at + (XIP_NOCACHE_NOALLOC_BASE - XIP_BASE);
-			map_flash = true;
-			size = off + 512;
-		}
-	}
-	br = size;
-
-	
-closefile:
-	f_close(&fil);
-cleanup:
-	f_mount(0, "", 1);
-
-	return br;
+	flash_is_fast = on;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////
-//                     filelist
+//                     Service zone
 ////////////////////////////////////////////////////////////////////////////////////
 
-void filelist(DIR_ENTRY* en,int da, int a)
+// Sleep while keeping USB alive (but without running PC commands).
+void usb_sleep_ms(uint32_t ms) {
+	absolute_time_t t = make_timeout_time_ms(ms);
+	do {
+		usb_pump();
+		msc_task();
+	} while (!time_reached(t));
+}
+
+// Bring the service zone (top of ROM[]) to life: only legal while nothing
+// above FLAT_SIZE is being served.
+static void svc_enter(void) {
+	if (svc_active) return;
+	// the flash erase/program routines run from the zone (see memmap_sd1000.ld)
+	memcpy(__svc_code_start__, __svc_code_source__, __svc_code_end__ - __svc_code_start__);
+	memset(__svc_start__, 0, __svc_end__ - __svc_start__);
+	svc_active = true;
+	mount_fatfs_disk();
+	msc_set_media(true);
+}
+
+// The zone is about to be overwritten by a ROM.
+static void svc_leave(void) {
+	if (!svc_active) return;
+	msc_set_media(false);
+	detach_fatfs_disk();
+	svc_active = false;
+}
+
+bool cart_svc_active(void) { return svc_active; }
+int cart_get_state(void) { return cart_state; }
+
+////////////////////////////////////////////////////////////////////////////////////
+//                     Directory
+////////////////////////////////////////////////////////////////////////////////////
+
+static int entry_compare(const void* p1, const void* p2)
 {
-  char longfilename[32];
+	const DIR_ENTRY* e1 = (const DIR_ENTRY*)p1;
+	const DIR_ENTRY* e2 = (const DIR_ENTRY*)p2;
+	if (e1->isDir && !e2->isDir) return -1;
+	else if (!e1->isDir && e2->isDir) return 1;
+	else return strcasecmp(e1->long_filename, e2->long_filename);
+}
 
-  for(int i=0;i<32*20;i++) ROM[50002+i]=0;
-    for(int n = 0;n<(a-da);n++) {
-		memset(longfilename,0,32);
-	
-	 	if (en[n+da].isDir) {
-			strcpy(longfilename,"DIR->");
-			ROM[51000+n]=1;
-			strcat(longfilename, en[n+da].long_filename);
-	 	} else {
-			ROM[51000+n]=0;
-			strcpy(longfilename, en[n+da].long_filename);
-	 	}
-	 	for(int i=0;i<31;i++) {
-      		ROM[50002+i+(n*32)]=longfilename[i];
-	  		if ((ROM[50002+i+(n*32)])<=20) ROM[50002+i+(n*32)]=32;
-     	}
-		strcpy((char*)&nomefiles[32*n], longfilename);
+static int is_valid_file(char *filename) {
+	char *ext = strrchr(filename, '.');
+	if (!ext || ext == filename) return 0;
+	ext++;
+	return strcasecmp(ext, "BIN") == 0 || strcasecmp(ext, "ROM") == 0 || strcasecmp(ext, "SMS") == 0
+		|| strcasecmp(ext, "SG") == 0 || strcasecmp(ext, "SC") == 0;
+}
+
+static int read_directory(char *dirpath) {
+	num_dir_entries = 0;
+	DIR_ENTRY *dst = files;
+	if (f_mount(&menu_fs, "", 1) != FR_OK) return 0;
+	if (f_opendir(&menu_dir, dirpath) == FR_OK) {
+		while (num_dir_entries < MAX_ENTRIES) {
+			if (f_readdir(&menu_dir, &fno) != FR_OK || fno.fname[0] == 0) break;
+			if (fno.fattrib & (AM_HID | AM_SYS)) continue;
+			dst->isDir = fno.fattrib & AM_DIR ? 1 : 0;
+			if (!dst->isDir && !is_valid_file(fno.fname)) continue;
+			strncpy(dst->long_filename, fno.fname, 31);
+			dst->long_filename[31] = 0;
+			dst++;
+			num_dir_entries++;
+		}
+		f_closedir(&menu_dir);
 	}
-	ROM[51030]=da;ROM[51031]=a;ROM[51032]=num_dir_entries;
-  }
+	f_mount(0, "", 1);
+	qsort(files, num_dir_entries, sizeof(DIR_ENTRY), entry_compare);
+	return 1;
+}
 
 ////////////////////////////////////////////////////////////////////////////////////
-//                     SEGAMenu
+//                     Menu (the original SD-1000 menu and its mailbox)
 ////////////////////////////////////////////////////////////////////////////////////
-void SEGAMenu(int tipo) { // 1=start,2=next page, 3=prev page, 4=dir up
-  int numfile=0;
-  int maxfile=0;
-  int ret=0;
-  int rootpos[255];
-  int lastpos;
-  	
-/////////////////// TIPO 1 /////////////////// 
-  	if (tipo==1) {
-		ret = read_directory(curPath);
-		if (!(ret)) error(1);
-		maxfile=20;
-		fileda=0;
-		if (maxfile>num_dir_entries) maxfile=num_dir_entries;
-		filea=fileda+maxfile;
-		filelist((DIR_ENTRY *)&files[0],fileda,filea);
-		//sleep_ms(1400);
-    } else 
-/////////////////// TIPO 2 /////////////////// 
-	if ((tipo==2) && (filea<num_dir_entries)) {
-		maxfile=20;
-		if ((filea+maxfile)>num_dir_entries) maxfile=num_dir_entries-filea;
-   		fileda=filea;
-		filea=fileda+maxfile;
-		filelist((DIR_ENTRY *)&files[0],fileda,filea);
-		//sleep_ms(3400);
-		
-	} else
-/////////////////// TIPO 3 /////////////////// 
-   	if ((tipo==3) && (fileda>=20)) {
-		fileda=fileda-20;
-		filea=fileda+20;
-		filelist((DIR_ENTRY *)&files[0],fileda,filea);
-	
+/*
+ The menu program writes a command to 50000 and its parameter to 50001, and
+ waits for 49999 to read 1. The list is at 50002 (20 names of 32), a directory
+ flag for each at 51000, and from/to/total at 51030.
+*/
+#define MB_DONE  49999
+#define MB_CMD   50000
+#define MB_PARAM 50001
+#define MB_LIST  50002
+#define MB_DIRS  51000
+
+static void filelist(int da, int a)
+{
+	char name[40];
+	memset(&ROM[MB_LIST], 0, 32*20);
+	for (int n = 0; n < (a-da); n++) {
+		memset(name, 0, sizeof(name));
+		if (files[n+da].isDir) { strcpy(name, "DIR->"); ROM[MB_DIRS+n] = 1; }
+		else ROM[MB_DIRS+n] = 0;
+		strncat(name, files[n+da].long_filename, 31);
+		for (int i = 0; i < 31; i++) {
+			unsigned char c = name[i];
+			ROM[MB_LIST+i+(n*32)] = c <= 20 ? 32 : c;
+		}
+	}
+	ROM[51030]=da; ROM[51031]=a; ROM[51032]=num_dir_entries;
+}
+
+static void menu_page(int tipo) {   // 1 = start, 2 = next page, 3 = previous page
+	int maxfile = 20;
+	if (tipo == 1) {
+		read_directory(curPath);
+		fileda = 0;
+		if (maxfile > num_dir_entries) maxfile = num_dir_entries;
+		filea = fileda + maxfile;
+		filelist(fileda, filea);
+	} else if (tipo == 2 && filea < num_dir_entries) {
+		if (filea + maxfile > num_dir_entries) maxfile = num_dir_entries - filea;
+		fileda = filea;
+		filea = fileda + maxfile;
+		filelist(fileda, filea);
+	} else if (tipo == 3 && fileda >= 20) {
+		fileda -= 20;
+		filea = fileda + 20;
+		filelist(fileda, filea);
 	}
 }
-////////////////////////////////////////////////////////////////////////////////////
-//                     Directory Up
-////////////////////////////////////////////////////////////////////////////////////
-void DirUp() {
+
+static void dir_up(void) {
 	int len = strlen(curPath);
-	if (len>0) {
+	if (len > 0) {
 		while (len && curPath[--len] != '/');
 		curPath[len] = 0;
-		//while (len && curPath[--len] != '/');
-		//curPath[len] = 0;
+	}
+}
+
+static void menu_image(void) {
+	memset(ROM, 0, FLAT_SIZE);
+	memcpy(ROM, _actest, sizeof(_actest));
+	map_mask = 0;
+	rom_mapper = 0;
+	romsize = 0;
+}
+
+// (console parked) put the menu in and start it
+static void cart_start_menu(void) {
+	flash_fast(false);
+	svc_enter();
+	curPath[0] = 0;
+	menu_image();
+	cart_state = CART_MENU;
+	cart_unpark();
+}
+
+static void menu_select(void) {
+	int numfile = ROM[MB_PARAM] + fileda - 1;
+	if (numfile < 0 || numfile >= num_dir_entries) { ROM[MB_DONE] = 1; return; }
+	if (files[numfile].isDir) {
+		if (strlen(curPath) + strlen(files[numfile].long_filename) + 2 < sizeof(curPath)) {
+			strcat(curPath, "/");
+			strcat(curPath, files[numfile].long_filename);
+		}
+		menu_page(1);
+		ROM[MB_DONE] = 1;
+		return;
+	}
+	strcpy(path, curPath);
+	strcat(path, "/");
+	strcat(path, files[numfile].long_filename);
+	memset(&ROM[MB_LIST], 0, 256);
+	strncpy((char *)&ROM[MB_LIST], path, 255);
+	usb_sleep_ms(700);              // the menu shows the name and gets out of the way
+	if (cart_launch(path) < 0) cart_goto_menu();
+}
+
+static void menu_task(void) {
+	int cmd = ROM[MB_CMD];
+	if (!cmd) return;
+	ROM[MB_CMD] = 0;
+	switch (cmd) {
+	case 1: menu_page(1); ROM[MB_DONE] = 1; break;      // read file list
+	case 2: menu_select(); break;                       // run file / open directory
+	case 3: menu_page(2); ROM[MB_DONE] = 1; break;      // next page
+	case 4: menu_page(3); ROM[MB_DONE] = 1; break;      // previous page
+	case 5: dir_up(); menu_page(1); ROM[MB_DONE] = 1; break;
+	}
+}
+
+void cart_fs_changed(void) {
+	// (the original menu has no way to be told)
+}
+
+////////////////////////////////////////////////////////////////////////////////////
+//                     Starting ROMs
+////////////////////////////////////////////////////////////////////////////////////
+
+// ROM[] holds the first min(size, n_ram pages) of a mapper ROM in file order:
+// make room for the console's RAM under page 3 and set the pages up. Pages
+// from n_ram up are described by flash_tbl (see cart_launch).
+static void mapper_setup(uint32_t size, uint32_t n_ram, uintptr_t *flash_tbl) {
+	uint32_t pages = 4, have = (size + PAGE - 1) / PAGE;
+	while (pages < have) pages <<= 1;
+	if (have > RAM_AT / PAGE) {
+		uint32_t top = (n_ram < have ? n_ram : have) * PAGE;
+		memmove(ROM + FLAT_SIZE, ROM + RAM_AT, top - RAM_AT);
+	}
+	memset(ROM + RAM_AT, 0, FLAT_SIZE - RAM_AT);
+	for (uint32_t i = 0; i < MAX_PAGES; i++) {
+		uint32_t p = i < have ? i : i % have;
+		if (p < 3) map_page[i] = (uintptr_t)(ROM + p * PAGE);
+		else if (p < n_ram) map_page[i] = (uintptr_t)(ROM + FLAT_SIZE + (p - 3) * PAGE);
+		else map_page[i] = (uintptr_t)(flash_tbl + (p - n_ram) * 32) | 1;
+	}
+	for (int i = 0; i < 3; i++) map_slot[i] = map_page[i];
+	map_mask = pages - 1;
+	rom_mapper = 1;
+}
+
+// how many pages of a mapper ROM of this size are kept in RAM
+static uint32_t ram_pages(uint32_t size) {
+	uint32_t have = (size + PAGE - 1) / PAGE;
+	return have <= 15 ? have : 14;      // 15 fill ROM[]; with pages in flash, their tables need room
+}
+
+int cart_usb_begin(void) {
+	if (cart_state == CART_NOCONSOLE || cart_state == CART_ERROR) return -1;
+	cart_park();
+	flash_fast(false);
+	svc_leave();
+	map_mask = 0;
+	memset(ROM, 0, ROM_SIZE);
+	return 0;
+}
+
+// ROM[] now holds size bytes: start it.
+// 0 = ok, 1 = started but the console was not seen restarting
+int cart_usb_start(int size, int mapper) {
+	(void)mapper;
+	if (size > 15 * PAGE) return -3;
+	romsize = size;
+	if (size > FLAT_SIZE) mapper_setup(size, 15, 0);
+	else { map_mask = 0; rom_mapper = 0; }
+	cart_state = CART_GAME;
+	return cart_unpark() ? 0 : 1;
+}
+
+// "reset": restart whatever is running
+int cart_restart(void) {
+	if (cart_state == CART_GAME) {
+		cart_park();
+		if (rom_mapper) {
+			memset(ROM + RAM_AT, 0, FLAT_SIZE - RAM_AT);
+			for (int i = 0; i < 3; i++) map_slot[i] = map_page[i];
+		}
+		return cart_unpark() ? 0 : 1;
+	}
+	return cart_goto_menu();
+}
+
+int cart_goto_menu(void) {
+	if (cart_state == CART_NOCONSOLE || cart_state == CART_ERROR) return -1;
+	cart_park();
+	cart_start_menu();
+	return last_boot ? 0 : 1;
+}
+
+// Start a ROM stored on the cart. <0 = error.
+int cart_launch(const char *name) {
+	FATFS fs;
+	FIL fil;
+	UINT br;
+	int rc = -2;
+	if (cart_state == CART_NOCONSOLE || cart_state == CART_ERROR) return -1;
+	if (f_mount(&fs, "", 1) != FR_OK) return -2;
+	if (f_open(&fil, name, FA_READ) != FR_OK) { f_mount(0, "", 1); return -2; }
+	uint32_t size = f_size(&fil);
+	if (size < 2 || size > ROM_MAX) { rc = -3; goto closefile; }
+
+	cart_park();
+	flash_fast(false);
+	map_mask = 0;
+	rc = -5;
+	if (size <= FLAT_SIZE) {
+		// the service zone can stay: the drive and the file commands keep working
+		svc_enter();
+		memset(ROM, 0, FLAT_SIZE);
+		if (f_read(&fil, ROM, size, &br) != FR_OK || br != size) goto closefile;
+		rom_mapper = 0;
+	} else {
+		uint32_t n_ram = ram_pages(size), have = (size + PAGE - 1) / PAGE;
+		uint32_t in_ram = n_ram * PAGE < size ? n_ram * PAGE : size;
+		uintptr_t *tbl = (uintptr_t *)(ROM + ROM_SIZE - (have - n_ram) * 32 * sizeof(uintptr_t));
+		svc_leave();                // from here the filesystem is read through the map in the flash
+		memset(ROM, 0, ROM_SIZE);
+		if (f_read(&fil, ROM, in_ram, &br) != FR_OK || br != in_ram) goto closefile;
+		mapper_setup(size, n_ram, tbl);
+		uint32_t mask = map_mask;
+		map_mask = 0;               // (core 1 is parked and does not look, but tbl is not there yet)
+		for (uint32_t off = n_ram * PAGE; off < have * PAGE; off += 512) {
+			const uint8_t *at = ROM + RAM_AT;                   // past the end of the file
+			unsigned char b;
+			if (off < size) {
+				if (f_lseek(&fil, off) != FR_OK || f_read(&fil, &b, 1, &br) != FR_OK || br != 1) goto closefile;
+				at = flash_fs_sector_xip(fil.sect);
+				if (!at) goto closefile;
+				at += XIP_NOCACHE_NOALLOC_BASE - XIP_BASE;      // read past the XIP cache
+			}
+			tbl[(off - n_ram * PAGE) >> 9] = (uintptr_t)at;
+		}
+		if (have > n_ram) {
+			flash_fast(true);
+			usb_sleep_ms(300);      // let core 0's code settle back into the XIP cache
+		}
+		map_mask = mask;
+	}
+	f_close(&fil);
+	f_mount(0, "", 1);
+	romsize = size;
+	cart_state = CART_GAME;
+	return cart_unpark() ? 0 : 1;
+
+closefile:
+	f_close(&fil);
+	f_mount(0, "", 1);
+	return rc;
+}
+
+////////////////////////////////////////////////////////////////////////////////////
+//                     Info for the USB port
+////////////////////////////////////////////////////////////////////////////////////
+
+void cart_fake_console(bool on) { gpio_set_pulls(CEROM2_PIN, on, !on); }
+int cart_flashtest(uint32_t khz, uint32_t div, uint32_t dly, uint32_t passes, uint32_t *ref_out) {
+	(void)khz; (void)div; (void)dly; (void)passes; *ref_out = 0; return -1;
+}
+void cart_parktest(uint32_t n1, uint32_t n2, uint32_t *got1, uint32_t *got2) { (void)n1; (void)n2; *got1 = *got2 = 0; }
+void cart_boot_stats(uint32_t out[4]) { out[0] = out[1] = out[2] = out[3] = 0; }
+void cart_hw(int out[4]) { out[0] = out[1] = out[2] = out[3] = 0; }
+int cart_menu_opts(void) { return 0; }
+int cart_sgm(void) { return 0; }
+uint32_t cart_boot_trace(const uint32_t **buf) { *buf = 0; return 0; }
+
+void cart_get_info(cart_info_t *info) {
+	info->state = cart_state;
+	info->console = console_seen();
+	info->mapper = rom_mapper;
+	info->romsize = (cart_state == CART_GAME) ? romsize : 0;
+	info->svc = svc_active;
+	info->parked = last_park;
+	info->booted = last_boot;
+	info->error = cart_error;
+}
+
+////////////////////////////////////////////////////////////////////////////////////
+//                     Main
+////////////////////////////////////////////////////////////////////////////////////
+
+void cart_init(void)
+{
+	vreg_set_voltage(VREG_VOLTAGE_1_25);
+	set_sys_clock_khz(250000, true);
+
+	gpio_init_mask(ALL_GPIO_MASK);
+	gpio_set_dir(DSRAM_PIN, GPIO_OUT);
+	gpio_put(DSRAM_PIN, true);
+
+	// the console is fed the parking program until the menu is ready for it
+	c1_cmd = 1;
+	core1_start();
+	svc_enter();
+}
+
+// called continuously from the main loop
+void cart_task(void)
+{
+	static absolute_time_t seen;       // last time the console was seen
+
+	if (cart_state == CART_NOCONSOLE) {
+		if (console_seen()) {
+			seen = get_absolute_time();
+			cart_park();
+			cart_start_menu();
+		}
+		return;
 	}
 
+	// console switched off while USB keeps us alive
+	if (console_seen()) seen = get_absolute_time();
+	else if (absolute_time_diff_us(seen, get_absolute_time()) > 200000) {
+		c1_cmd = 1;
+		c1_parked = 0;
+		cart_state = CART_NOCONSOLE;
+		flash_fast(false);
+		svc_leave();
+		svc_enter();
+		return;
+	}
+
+	if (cart_state == CART_MENU) menu_task();
 }
-////////////////////////////////////////////////////////////////////////////////////
-//                     LOAD Game
-////////////////////////////////////////////////////////////////////////////////////
-void LoadGame(){ 
-  int numfile=0;
-  int numErr=0;
-  int romLen=0;
-  char longfilename[32];
-  
-  char firstbyte=0x0;
-
-    numfile=ROM[50001]+fileda-1;
-	DIR_ENTRY *entry = (DIR_ENTRY *)&files[0];
-    
-	strcpy(longfilename,entry[numfile].long_filename);
-    if (entry[numfile].isDir)
-	{	// directory
-     	strcat(curPath, "/");
-		strcat(curPath, entry[numfile].filename);
-		ROM[50000]=1; // re-read dir, path is changed
-		SEGAMenu(1);
-	} else {
-		memset(path,0,sizeof(path));
-		strcat(path,curPath);
-		strcat(path, "/");
-		strcat(path,longfilename);
-   		for (int i=0;i<sizeof(path);i++) ROM[50002+i]=path[i];
-		ROM[50000]=5;
-		sleep_ms(540);
-  		reset();
-        romLen = load_file(path);  // load rom in files[]
-        //load_file("/B/Bank Panic (JP).sg");
-	
-  		reset(); 
-		if (romLen > 65536) {
-			memset(ROM + 0xC000, 0, 0x4000);
-			if (map_flash) flash_fast();
-		} else
-			memcpy(ROM,files,sizeof(ROM));
-		 in_menu = false; // <--- IL GIOCO PARTE, IL PICO ATTIVA IL FILTRO RIGIDO SU CEROM2!
-
-		 reset(); 
-
-       while(1);    
-  }
-  
-}
-////////////////////////////////////////////////////////////////////////////////////
-//                     Sega Cart Main
-////////////////////////////////////////////////////////////////////////////////////
-
-void sega_cart_main()
-{
-    uint32_t pins;
-    uint32_t addr;
-    uint32_t dataOut=0;
-    uint16_t dataWrite=0;
- 
- printf("Sega_cart_main\n");
-
-vreg_set_voltage(VREG_VOLTAGE_1_25);
-
-//sleep_us(100);
-set_sys_clock_khz(250000, true);
-
-       
-
-    gpio_init_mask(ALL_GPIO_MASK);
-  
-    gpio_init(DSRAM_PIN);
-    gpio_set_dir(DSRAM_PIN, GPIO_OUT);
-    gpio_put(DSRAM_PIN, true);    
-	// Esempio nel setup dei GPIO (es. se CON_PIN è il numero del GPIO associato a CON/B11)
-
-	
-
-  stdio_init_all();   // for serial output, via printf()
-  printf("Start\n");
-
-  memcpy(ROM,_actest,sizeof(_actest));
-
-  multicore_launch_core1(core1_main);
-   
-  // Initial conditions 
-  curPath[0]=0;
-  while (1) {
-	 cmd_executing=false;
-     cmd=ROM[50000];
-
-     if ((cmd>0)&&!(cmd_executing)) {
-      switch (cmd) {
-      case 1:  // read file list
-        cmd_executing=true;
-        //sleep_ms(200);
-	    ROM[50000]=0;
-    	SEGAMenu(1);
-	 	ROM[49999]=1;
-      	break;
-      case 2:  // run file list
-        cmd_executing=true;
-    	ROM[50000]=0;
-	 	LoadGame();
-		ROM[49999]=1;
-      	break;
-      case 3:  // next page
-	    sleep_ms(200);
-	    cmd_executing=true;
-      	ROM[50000]=0;
-     	SEGAMenu(2);
-		ROM[49999]=1;
-      	break;
-      case 4:  // prev page
-        cmd_executing=true;
-      	ROM[50000]=0;
-     	SEGAMenu(3);
-		ROM[49999]=1;
-      	break;
-	  case 5:  // up dir
-        cmd_executing=true;
-      	sleep_ms(200);
-	    ROM[50000]=0;
-      	DirUp();
-		SEGAMenu(1);
-		ROM[49999]=1;
-      	break;
-    }     
-   }
-  }
-}
- 	

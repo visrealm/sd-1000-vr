@@ -1,7 +1,7 @@
 /*
-//                       SD-1000 MultiCART by Andrea Ottaviani 2024
+//                       PiCOLECO MultiCART by Andrea Ottaviani 2024
 //
-//  SEGA SC-3000 - SG-1000  multicart based on Raspberry Pico board -
+//  COLECOVISION  multicart based on Raspberry Pico board -
 //
 //  More info on https://github.com/aotta/ 
 //
@@ -11,116 +11,123 @@
 // 
 //   Edit myboard.h depending on the type of flash memory on the pico clone//
 //
-//   v. 1.0 2024-03-26 : Initial version for Pi Pico 
+//   v. 1.0 2024-05-15 : Initial version for Pi Pico 
+//   usb-256k          : USB and the cartridge now run side by side, so the
+//                       cart can be plugged into the PC while in the console
 //
 */
 
-
-
-#include <stdio.h>
+#include "hardware/timer.h"
 #include <string.h>
 
 #include "pico/stdlib.h"
 #include "pico/time.h"
+#include "hardware/sync.h"
 #include "tusb.h"
+#include "hardware/structs/usb.h"
 
-#include "sega_cart.h"
+#include "cart.h"
 #include "fatfs_disk.h"
+#include "flash_fs.h"
 
-//void cdc_task(void);
+extern char __StackBottom[], __StackTop[];
 
+// fill the unused part of the core 0 stack so "info" can report the high water mark
+static void __attribute__((noinline)) stack_paint(void)
+{
+  char *sp = (char *)__builtin_frame_address(0) - 64;
+  for (char *p = __StackBottom; p < sp; p++) *p = 0xA5;
+}
+
+unsigned stack_free(void)
+{
+  char *p = __StackBottom;
+  while (p < __StackTop && *p == (char)0xA5) p++;
+  return (unsigned)(p - __StackBottom);
+}
 
 //--------------------------------------------------------------------+
-// USB CDC
+// USB stack guard
 //--------------------------------------------------------------------+
-void cdc_task(void)
-{
-  // connected() check for DTR bit
-  // Most but not all terminal client set this when making connection
-  // if ( tud_cdc_connected() )
-  {
-    // connected and there are data available
-    if ( tud_cdc_available() )
-    {
-      // read data
-      char buf[64];
-      uint32_t count = tud_cdc_read(buf, sizeof(buf));
-      (void) count;
+// The RP2040 TinyUSB port panic()s on some conditions that a slow or
+// re-enumerating host can provoke (seen on hardware: "ep 80 was already
+// available", when a stale SETUP is processed after a bus reset). A panic
+// would stop core 0 for good, and with it the menu and all of USB. So every
+// call into the stack that can start a transfer goes through usb_guard():
+// a panic inside it unwinds to here and USB is restarted from scratch, which
+// the PC sees as an unplug + replug. The cartridge side is not affected.
 
-      // Echo back
-      // Note: Skip echo by commenting out write() and write_flush()
-      // for throughput test e.g
-      //    $ dd if=/dev/zero of=/dev/ttyACM0 count=10000
-      tud_cdc_write(buf, count);
-      tud_cdc_write_flush();
-    }
+static intptr_t *usb_jb;        // innermost active guard (core 0, thread mode)
+static unsigned usb_restart_count;
+
+unsigned usb_restarts(void) { return usb_restart_count; }
+// A PC is talking to us: it sends a frame number every millisecond while it is.
+// (With no way to sense VBUS, an unplugged cable looks like nothing at all, and
+// the idle lines float instead of reading as a suspended bus.)
+bool usb_connected(void)
+{
+  static uint32_t last_frame, last_change;
+  uint32_t frame = usb_hw->sof_rd, now = timer_hw->timerawl;
+  if (frame != last_frame) { last_frame = frame; last_change = now; }
+  return tud_mounted() && (now - last_change) < 200000;
+}
+
+void __attribute__((noreturn)) picoleco_panic(const char *fmt, ...)
+{
+  (void)fmt;
+  uint32_t ipsr;
+  pico_default_asm_volatile("mrs %0, ipsr" : "=r" (ipsr));
+  if (usb_jb && get_core_num() == 0 && ipsr == 0) __builtin_longjmp(usb_jb, 1);
+  while (1) tight_loop_contents();
+}
+
+static void __attribute__((noinline)) usb_guard(void (*fn)(void *), void *arg)
+{
+  intptr_t jb[5];
+  intptr_t *volatile prev = usb_jb;
+  if (!__builtin_setjmp(jb)) {
+    usb_jb = jb;
+    fn(arg);
+    usb_jb = prev;
+    return;
   }
+  // panic inside fn
+  usb_jb = prev;
+  if (prev) __builtin_longjmp(prev, 1);   // nested: let the outermost guard handle it
+  restore_interrupts(0);                  // (thread mode, nothing should have them off)
+  usb_restart_count++;
+  tud_deinit(0);
+  tusb_init();
 }
 
-// Invoked when cdc when line state changed e.g connected/disconnected
-void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts)
-{
-  (void) itf;
-  (void) rts;
+struct usb_io { void *buf; unsigned n; unsigned r; };
+static void g_task(void *a)  { (void)a; tud_task(); }
+static void g_flush(void *a) { (void)a; tud_cdc_write_flush(); }
+static void g_write(void *a) { struct usb_io *io = a; io->r = tud_cdc_write(io->buf, io->n); }
+static void g_read(void *a)  { struct usb_io *io = a; io->r = tud_cdc_read(io->buf, io->n); }
 
-  // TODO set some indicator
-  if ( dtr )
-  {
-    // Terminal connected
-  }else
-  {
-    // Terminal disconnected
-  }
-}
-
-// Invoked when CDC interface received data from host
-void tud_cdc_rx_cb(uint8_t itf)
-{
-  (void) itf;
-}
-
+void usb_pump(void)  { usb_guard(g_task, 0); }
+void usb_flush(void) { usb_guard(g_flush, 0); }
+unsigned usb_write(const void *buf, unsigned n) { struct usb_io io = { (void *)buf, n, 0 }; usb_guard(g_write, &io); return io.r; }
+unsigned usb_read(void *buf, unsigned n)        { struct usb_io io = { buf, n, 0 }; usb_guard(g_read, &io); return io.r; }
 
 int main(void)
 {
-   tusb_init();
-   stdio_init_all();   // for serial output, via printf()
-   
-    tud_init(BOARD_TUD_RHPORT);
-    gpio_init(CEROM2_PIN);
-    gpio_set_dir(CEROM2_PIN, GPIO_IN);
-   
-    while(1) {          
-      
-    while (to_ms_since_boot(get_absolute_time()) < 200)
-    {
-      if ((gpio_get(CEROM2_PIN)))
-        sega_cart_main();
-    }
+  stack_paint();
+  cart_init();      // clocks, pins, service zone (flash FS)
+  // The console is already being served. After a reset that was not a power
+  // cycle the PC must see us gone from the bus for long enough to notice,
+  // or it keeps talking to a device that no longer has its address.
+  while (timer_hw->timerawl < 500000) tight_loop_contents();
+  tusb_init();
 
-     
-       // init device stack on configured roothub port
-       // we are presumably powered from USB
-       // enter USB mass storage mode
-     //  tud_init(BOARD_TUD_RHPORT);
-     //  stdio_init_all();   // for serial output, via printf()
-     //  printf("Start\n");
-
-       while (1) {
-          tud_task(); // tinyusb device task
-          // powered before the console (USB or a debug probe): start the cart
-          // when the console comes up, unless a PC has the drive
-          {
-            static uint32_t high_since;
-            uint32_t now = to_ms_since_boot(get_absolute_time());
-            if (!gpio_get(CEROM2_PIN) || tud_mounted()) high_since = now;
-            else if (now - high_since > 100) sega_cart_main();
-          }
-         
-          cdc_task();
-       }
-    
-    }
-   return 0;
+  while (1) {
+    usb_pump();     // tinyusb device task
+    msc_task();
+    usb_cmd_task(); // commands from the PC on the CDC port
+    cart_task();    // console detection + menu
+  }
+  return 0;
 }
 
 //--------------------------------------------------------------------+
@@ -130,29 +137,28 @@ int main(void)
 // Invoked when device is mounted
 void tud_mount_cb(void)
 {
-  printf("Device mounted\n"); 
-  if (!mount_fatfs_disk())
+  // first time on a PC: make the filesystem (only possible while no game is loaded).
+  // Only on a cart that has never held one: storage that has data but no valid
+  // signature is left as it is, for the user to decide ("format" over USB).
+  if (cart_svc_active() && !fatfs_is_mounted() && flash_fs_blank()) {
     create_fatfs_disk();
+    msc_set_media(false);
+    msc_set_media(true);
+  }
 }
 
 // Invoked when device is unmounted
 void tud_umount_cb(void)
 {
-  printf("Device unmounted\n");  
 }
 
 // Invoked when usb bus is suspended
-// remote_wakeup_en : if host allow us  to perform remote wakeup
-// Within 7ms, device must draw an average of current less than 2.5 mA from bus
 void tud_suspend_cb(bool remote_wakeup_en)
 {
   (void) remote_wakeup_en;
-//  blink_interval_ms = BLINK_SUSPENDED;
 }
 
 // Invoked when usb bus is resumed
 void tud_resume_cb(void)
 {
-//  blink_interval_ms = BLINK_MOUNTED;
 }
-

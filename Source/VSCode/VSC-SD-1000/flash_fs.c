@@ -1,7 +1,7 @@
 /*
-//                       SD-1000 MultiCART by Andrea Ottaviani 2024
+//                       PiCOLECO MultiCART by Andrea Ottaviani 2024
 //
-//  SEGA SC-3000 - SG-1000  multicart based on Raspberry Pico board -
+//  COLECOVISION  multicart based on Raspberry Pico board -
 //
 //  More info on https://github.com/aotta/ 
 //
@@ -11,9 +11,10 @@
 // 
 //   Edit myboard.h depending on the type of flash memory on the pico clone//
 //
-//   v. 1.0 2024-03-26 : Initial version for Pi Pico 
+//   v. 1.0 2024-05-15 : Initial version for Pi Pico 
 //
 */
+
 
 #include "pico/stdlib.h"
 #include "hardware/flash.h"
@@ -23,6 +24,8 @@
 #include <string.h>
 
 #include "flash_fs.h"
+
+#define SVC_BSS __attribute__((section(".svc_bss")))
 
 // Implements 512 byte FAT sectors on 4096 byte flash sectors.
 // Doesn't really implement wear levelling (e.g. the fs_map) so not for heavy use but should be
@@ -39,10 +42,18 @@ typedef struct {
     uint16_t sectors[NUM_FAT_SECTORS];  // map FAT sectors -> flash sectors
 } sector_map;
 
-sector_map fs_map;
-bool fs_map_needs_written[15];
+// The big tables live in the service zone (top of the ROM buffer, see
+// memmap_picoleco.ld), so they only exist while no game is loaded.
+// flash_fs_detach() switches reads over to the copy of the map held in flash.
+SVC_BSS sector_map fs_map;
+SVC_BSS bool fs_map_needs_written[15];
 
-uint8_t used_bitmap[NUM_FLASH_SECTORS];    // we will use 256 flash sectors for 2048 fat sectors
+SVC_BSS uint8_t used_bitmap[NUM_FLASH_SECTORS];    // we will use 256 flash sectors for 2048 fat sectors
+SVC_BSS static uint8_t sector_copy_buf[FLASH_SECTOR_SIZE];
+
+// the sector map as stored in flash (always valid once synced)
+#define FLASH_MAP ((const sector_map *)(XIP_BASE + HW_FLASH_STORAGE_BASE))
+static bool fs_attached = false;    // RAM copy of the map is valid, writes allowed
 
 uint16_t write_sector = 0;   // which flash sector we are writing to
 uint8_t write_sector_bitmap = 0;   // 1 for each free 512 byte page on the sector
@@ -62,6 +73,7 @@ void flash_erase_with_copy_sector(uint16_t sector, uint8_t preserve_bitmap);
 
 void debug_print_in_use() {
     return;
+#if 0
     // just shows first 1meg
     printf("IN USE-----------------------------------\n");
     for (int i=0; i<16; i++) {
@@ -72,6 +84,7 @@ void debug_print_in_use() {
             used_bitmap[i*16+12], used_bitmap[i*16+13], used_bitmap[i*16+14], used_bitmap[i*16+15]);
     }
     printf("END--------------------------------------\n");
+#endif
 }
 
 void write_fs_map()
@@ -145,7 +158,7 @@ int flash_fs_mount()
     // read the first sector, with header
     flash_read_sector(0, 0, &fs_map, 4096);
     if (memcmp(fs_map.header, MAGIC_8_BYTES, 8) != 0) {
-        printf("mountFlashFS() - magic bytes not found\n");
+        fs_attached = false;
         return 1;
     }
     // read the remaining 14 sectors without headers
@@ -154,28 +167,75 @@ int flash_fs_mount()
 
     init_used_bitmap();
     debug_print_in_use();
+    fs_attached = true;
     return 0;
+}
+
+// Write out anything pending, then stop using the RAM tables: the service zone
+// is about to be overwritten by a ROM. Reads keep working from the flash map.
+void flash_fs_detach()
+{
+    if (fs_attached)
+        write_fs_map();
+    fs_attached = false;
+}
+
+bool flash_fs_attached() { return fs_attached; }
+
+bool flash_fs_present()
+{
+    return memcmp(FLASH_MAP->header, MAGIC_8_BYTES, 8) == 0;
+}
+
+// Where a FAT sector's 512 bytes are in flash, as an address that can be read
+// directly (0 if the sector was never written). For ROMs served from flash.
+const uint8_t *flash_fs_sector_xip(uint16_t fat_sector)
+{
+    int mapEntry = fs_attached ? fs_map.sectors[fat_sector] : FLASH_MAP->sectors[fat_sector];
+    if (!mapEntry) return 0;
+    return (const uint8_t *)(XIP_BASE + HW_FLASH_STORAGE_BASE
+        + (getMapSector(mapEntry) * FLASH_SECTOR_SIZE) + (getMapOffset(mapEntry) * 512));
+}
+
+// Nothing has ever been stored: the whole sector map area is erased flash. Only then
+// is it safe to make a filesystem unasked. Anything else without the signature is
+// a damaged filesystem, which is left alone (see the USB "format" command).
+bool flash_fs_blank()
+{
+    const uint8_t *p = (const uint8_t *)FLASH_MAP;
+    for (uint32_t i = 0; i < 15 * FLASH_SECTOR_SIZE; i++)
+        if (p[i] != 0xFF) return false;
+    return true;
+}
+
+bool flash_fs_dirty()
+{
+    if (!fs_attached) return false;
+    for (int i=0; i<15; i++)
+        if (fs_map_needs_written[i]) return true;
+    return false;
 }
 
 void flash_fs_create()
 {
-    printf("flash_fs_create()\n");
     memset(&fs_map, 0, sizeof(fs_map));
     memcpy(fs_map.header, MAGIC_8_BYTES, 8);
     for (int i=0; i<15; i++)
         fs_map_needs_written[i] = true;
     write_fs_map();
     init_used_bitmap();
+    fs_attached = true;
 }
 
 void flash_fs_sync()
 {
-    write_fs_map();
+    if (fs_attached)
+        write_fs_map();
 }
 
 void flash_fs_read_FAT_sector(uint16_t fat_sector, void *buffer)
 {
-    int mapEntry = fs_map.sectors[fat_sector];
+    int mapEntry = fs_attached ? fs_map.sectors[fat_sector] : FLASH_MAP->sectors[fat_sector];
     if (mapEntry)
         flash_read_sector(getMapSector(mapEntry), getMapOffset(mapEntry), buffer, 512);
     else
@@ -185,6 +245,7 @@ void flash_fs_read_FAT_sector(uint16_t fat_sector, void *buffer)
 
 void flash_fs_write_FAT_sector(uint16_t fat_sector, const void *buffer)
 {
+    if (!fs_attached) return;   // caller's verify will fail
     uint16_t mapEntry = fs_map.sectors[fat_sector];
     if (mapEntry)
     {   // mark any previous flash allocated as unused
@@ -204,10 +265,13 @@ void flash_fs_write_FAT_sector(uint16_t fat_sector, const void *buffer)
 
 bool flash_fs_verify_FAT_sector(uint16_t fat_sector, const void *buffer)
 {
-    uint8_t read_buf[512];
-    flash_fs_read_FAT_sector(fat_sector, read_buf);
-    if (memcmp(buffer, read_buf, 512) == 0) return true;
-    return false;
+    // compare straight against flash (no 512 byte stack buffer)
+    if (!fs_attached) return false;
+    int mapEntry = fs_map.sectors[fat_sector];
+    if (!mapEntry) return false;
+    const void *p = (const void *)(XIP_BASE + HW_FLASH_STORAGE_BASE
+        + (getMapSector(mapEntry) * FLASH_SECTOR_SIZE) + (getMapOffset(mapEntry) * 512));
+    return memcmp(buffer, p, 512) == 0;
 }
 
 /* Low level flash functions */
@@ -243,20 +307,11 @@ void flash_write_sector(uint16_t sector, uint8_t offset, const void *buffer, uin
 void flash_erase_with_copy_sector(uint16_t sector, uint8_t preserve_bitmap)
 {
 //  printf("[FS] ERASE with COPY: %d\n", sector);
-    uint8_t buf[FLASH_SECTOR_SIZE];
+    uint8_t *buf = sector_copy_buf;    // was a 4k stack buffer
     flash_read_sector(sector, 0, buf, FLASH_SECTOR_SIZE);
     flash_erase_sector(sector);
     for (int i=0; i<8; i++) {
         if (preserve_bitmap & (1 << i))
            flash_write_sector(sector, i, buf + (i * 512), 512);
     }
-}
-
-// Where a FAT sector's 512 bytes lie in the flash (XIP address), or 0 if it has none.
-const uint8_t *flash_fs_sector_xip(uint16_t fat_sector)
-{
-    int mapEntry = fs_map.sectors[fat_sector];
-    if (!mapEntry) return 0;
-    return (const uint8_t *)(XIP_BASE + HW_FLASH_STORAGE_BASE
-        + (getMapSector(mapEntry) * FLASH_SECTOR_SIZE) + (getMapOffset(mapEntry) * 512));
 }

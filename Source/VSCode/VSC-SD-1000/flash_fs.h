@@ -1,7 +1,7 @@
 /*
-//                       SD-1000 MultiCART by Andrea Ottaviani 2024
+//                       PiCOLECO MultiCART by Andrea Ottaviani 2024
 //
-//  SEGA SC-3000 - SG-1000  multicart based on Raspberry Pico board -
+//  COLECOVISION  multicart based on Raspberry Pico board -
 //
 //  More info on https://github.com/aotta/ 
 //
@@ -11,9 +11,10 @@
 // 
 //   Edit myboard.h depending on the type of flash memory on the pico clone//
 //
-//   v. 1.0 2024-03-26 : Initial version for Pi Pico 
+//   v. 1.0 2024-05-15 : Initial version for Pi Pico 
 //
 */
+
 
 
 
@@ -29,6 +30,11 @@ void flash_fs_sync();
 void flash_fs_read_FAT_sector(uint16_t fat_sector, void *buffer);
 void flash_fs_write_FAT_sector(uint16_t fat_sector, const void *buffer);
 bool flash_fs_verify_FAT_sector(uint16_t fat_sector, const void *buffer);
-const uint8_t *flash_fs_sector_xip(uint16_t fat_sector);
+void flash_fs_detach();     // sync, then serve reads from the flash copy of the map (RAM tables no longer needed)
+bool flash_fs_attached();   // RAM tables valid, writes allowed
+bool flash_fs_present();    // a flash FS exists
+const uint8_t *flash_fs_sector_xip(uint16_t fat_sector);    // a FAT sector's place in flash, or 0
+bool flash_fs_blank();      // nothing there at all (new cart): safe to format unasked
+bool flash_fs_dirty();      // map changes not yet written to flash
 
 #endif

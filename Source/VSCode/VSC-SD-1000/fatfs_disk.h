@@ -1,7 +1,7 @@
 /*
-//                       SD-1000 MultiCART by Andrea Ottaviani 2024
+//                       PiCOLECO MultiCART by Andrea Ottaviani 2024
 //
-//  SEGA SC-3000 - SG-1000  multicart based on Raspberry Pico board -
+//  COLECOVISION  multicart based on Raspberry Pico board -
 //
 //  More info on https://github.com/aotta/ 
 //
@@ -11,9 +11,11 @@
 // 
 //   Edit myboard.h depending on the type of flash memory on the pico clone//
 //
-//   v. 1.0 2024-03-26 : Initial version for Pi Pico 
+//   v. 1.0 2024-05-15 : Initial version for Pi Pico 
 //
 */
+
+
 
 #ifndef __FATFS_DISK_H__
 #define __FATFS_DISK_H__
@@ -25,6 +27,7 @@
 
 void create_fatfs_disk();
 bool mount_fatfs_disk();
+void detach_fatfs_disk();
 bool fatfs_is_mounted();
 uint32_t fatfs_disk_read(uint8_t* buff, uint32_t sector, uint32_t count);
 uint32_t fatfs_disk_write(const uint8_t* buff, uint32_t sector, uint32_t count);

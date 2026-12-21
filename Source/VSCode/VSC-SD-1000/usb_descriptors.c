@@ -241,7 +241,7 @@ char const* string_desc_arr [] =
 {
   (const char[]) { 0x09, 0x04 }, // 0: is supported language is English (0x0409)
   "MindSoft",                      // 1: Manufacturer
-  "SDPicoCart",                    // 2: Product
+  "SD-1000-VR",                     // 2: Product
   "123456789012",                  // 3: Serials, should use chip ID
   "SDPicoCart CDC",                // 4: CDC Interface
   "SDPicoCart MSC",                // 5: MSC Interface
