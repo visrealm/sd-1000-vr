@@ -113,6 +113,9 @@ static uintptr_t __not_in_flash("cart") map_page[MAX_PAGES];
 
 static void svc_enter(void);
 static void svc_leave(void);
+static void big_hold(void);
+static void big_wait(void);
+static bool big_pending;
 
 ////////////////////////////////////////////////////////////////////////////////////
 //                     Error(N)
@@ -534,6 +537,8 @@ static void menu_image(void) {
 
 // (console parked) put the menu in and start it
 static void cart_start_menu(void) {
+	big_pending = false;
+	map_mask = 0;
 	flash_fast(false);
 	svc_enter();
 	curPath[0] = 0;
@@ -560,7 +565,7 @@ static void menu_select(void) {
 	memset(&ROM[MB_LIST], 0, 256);
 	strncpy((char *)&ROM[MB_LIST], path, 255);
 	usb_sleep_ms(700);              // the menu shows the name and gets out of the way
-	if (cart_launch(path) < 0) cart_goto_menu();
+	cart_launch(path);              // (back in the menu if that fails)
 }
 
 static void menu_task(void) {
@@ -634,6 +639,10 @@ int cart_restart(void) {
 	if (cart_state == CART_GAME) {
 		cart_park();
 		if (rom_mapper) memset(MAP_RAM, 0, MAP_RAM_MASK + 1);
+		if (map_flash) {            // from flash: wait for the cache to settle again
+			big_hold();
+			return 0;
+		}
 		return cart_unpark() ? 0 : 1;
 	}
 	return cart_goto_menu();
@@ -646,25 +655,60 @@ int cart_goto_menu(void) {
 	return last_boot ? 0 : 1;
 }
 
-// Start a ROM stored on the cart. <0 = error.
+// Running pages from flash, the way PiCOLECO-VR does (after mvancopp1's fork of
+// PiCOLECO, https://github.com/mvancopp1/PiCOLECO): a table of where each 512
+// bytes of the file are, read through the uncached alias of the flash with the
+// flash clock doubled. A cache miss on core 0 holds up core 1's read and makes it
+// late, so the console is only let go once the cache has settled: big_wait().
+static uint32_t big_miss;
+static absolute_time_t big_since, big_from;
+
+static inline uint32_t xip_misses(void) { return xip_ctrl_hw->ctr_acc - xip_ctrl_hw->ctr_hit; }
+
+// the console stays parked until big_wait() lets it go
+static void big_hold(void) {
+	big_miss = xip_misses();
+	big_since = big_from = get_absolute_time();
+	big_pending = true;
+}
+
+// (from cart_task) start the parked console once nothing has missed the cache
+// for a while: long enough to have seen the PC's regular traffic, if there is a PC
+static void big_wait(void) {
+	absolute_time_t now = get_absolute_time();
+	uint32_t m = xip_misses();
+	if (m != big_miss) { big_miss = m; big_since = now; }
+	if (absolute_time_diff_us(big_since, now) > (tud_mounted() ? 1500000 : 250000)
+	 || absolute_time_diff_us(big_from, now) > 6000000) {
+		big_pending = false;
+		cart_unpark();
+	}
+}
+
+// Start a ROM stored on the cart.
+// <0: error (the console is left in the menu), 0 ok, 1 started but not seen restarting
 int cart_launch(const char *name) {
 	FATFS fs;
 	FIL fil;
 	UINT br;
 	int rc = -2;
-	if (cart_state == CART_NOCONSOLE || cart_state == CART_ERROR) return -1;
-	if (f_mount(&fs, "", 1) != FR_OK) return -2;
-	if (f_open(&fil, name, FA_READ) != FR_OK) { f_mount(0, "", 1); return -2; }
-	uint32_t size = f_size(&fil);
-	if (size < 2 || size > ROM_MAX) { rc = -3; goto closefile; }
+	uint32_t size;
 
+	if (cart_state == CART_NOCONSOLE || cart_state == CART_ERROR) return -1;
 	cart_park();
 	flash_fast(false);
+	big_pending = false;
 	map_mask = 0;
+	// only read access is needed, and that works from the flash copy of the FS map
+	svc_leave();
+	if (f_mount(&fs, "", 1) != FR_OK) goto fail;
+	rc = -3;
+	if (f_open(&fil, name, FA_READ) != FR_OK) goto unmount;
+	size = f_size(&fil);
+	rc = -4;
+	if (size < 2 || size > ROM_MAX) goto closefile;
 	rc = -5;
 	if (size <= FLAT_SIZE) {
-		// the service zone can stay: the drive and the file commands keep working
-		svc_enter();
 		memset(ROM, 0, FLAT_SIZE);
 		if (f_read(&fil, ROM, size, &br) != FR_OK || br != size) goto closefile;
 		rom_mapper = 0;
@@ -672,12 +716,8 @@ int cart_launch(const char *name) {
 		uint32_t n_ram = ram_pages(size), have = (size + PAGE - 1) / PAGE;
 		uint32_t in_ram = n_ram * PAGE < size ? n_ram * PAGE : size;
 		uintptr_t *tbl = (uintptr_t *)(ROM + ROM_SIZE - (have - n_ram) * 32 * sizeof(uintptr_t));
-		svc_leave();                // from here the filesystem is read through the map in the flash
 		memset(ROM, 0, ROM_SIZE);
 		if (f_read(&fil, ROM, in_ram, &br) != FR_OK || br != in_ram) goto closefile;
-		mapper_setup(size, n_ram, tbl);
-		uint32_t mask = map_mask;
-		map_mask = 0;               // (core 1 is parked and does not look, but tbl is not there yet)
 		for (uint32_t off = n_ram * PAGE; off < have * PAGE; off += 512) {
 			const uint8_t *at = ROM;                            // past the end of the file
 			unsigned char b;
@@ -689,21 +729,25 @@ int cart_launch(const char *name) {
 			}
 			tbl[(off - n_ram * PAGE) >> 9] = (uintptr_t)at;
 		}
-		if (have > n_ram) {
-			flash_fast(true);
-			usb_sleep_ms(300);      // let core 0's code settle back into the XIP cache
-		}
-		map_mask = mask;
+		mapper_setup(size, n_ram, tbl);
 	}
 	f_close(&fil);
 	f_mount(0, "", 1);
 	romsize = size;
 	cart_state = CART_GAME;
+	if (map_flash) {
+		flash_fast(true);
+		big_hold();
+		return 0;
+	}
 	return cart_unpark() ? 0 : 1;
 
 closefile:
 	f_close(&fil);
+unmount:
 	f_mount(0, "", 1);
+fail:
+	cart_goto_menu();
 	return rc;
 }
 
@@ -772,6 +816,7 @@ void cart_task(void)
 	if (console_seen()) seen = get_absolute_time();
 	else if (absolute_time_diff_us(seen, get_absolute_time()) > 200000) {
 		cart_park();
+		big_pending = false;
 		cart_state = CART_NOCONSOLE;
 		flash_fast(false);
 		svc_leave();
@@ -779,5 +824,6 @@ void cart_task(void)
 		return;
 	}
 
+	if (big_pending) big_wait();
 	if (cart_state == CART_MENU) menu_task();
 }
