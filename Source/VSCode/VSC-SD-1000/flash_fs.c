@@ -161,7 +161,7 @@ void flash_fs_create()
 {
     printf("flash_fs_create()\n");
     memset(&fs_map, 0, sizeof(fs_map));
-    strcpy(fs_map.header, MAGIC_8_BYTES);
+    memcpy(fs_map.header, MAGIC_8_BYTES, 8);
     for (int i=0; i<15; i++)
         fs_map_needs_written[i] = true;
     write_fs_map();
@@ -250,4 +250,13 @@ void flash_erase_with_copy_sector(uint16_t sector, uint8_t preserve_bitmap)
         if (preserve_bitmap & (1 << i))
            flash_write_sector(sector, i, buf + (i * 512), 512);
     }
+}
+
+// Where a FAT sector's 512 bytes lie in the flash (XIP address), or 0 if it has none.
+const uint8_t *flash_fs_sector_xip(uint16_t fat_sector)
+{
+    int mapEntry = fs_map.sectors[fat_sector];
+    if (!mapEntry) return 0;
+    return (const uint8_t *)(XIP_BASE + HW_FLASH_STORAGE_BASE
+        + (getMapSector(mapEntry) * FLASH_SECTOR_SIZE) + (getMapOffset(mapEntry) * 512));
 }

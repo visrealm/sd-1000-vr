@@ -29,6 +29,9 @@
 #include "hardware/flash.h"
 #include "hardware/sync.h"
 #include "hardware/clocks.h"
+#include "hardware/structs/ssi.h"
+#include "hardware/structs/xip_ctrl.h"
+#include "flash_fs.h"
 
 
 #include "rom.h"
@@ -131,9 +134,15 @@ unsigned char ROM[BINLENGTH];
 #define MAPLENGTH  (128*1024L)
 #define IMGLENGTH  (MAPLENGTH - 0xC000)
 unsigned char files[IMGLENGTH] = {0};
-static const unsigned char * __not_in_flash("map") map_page[MAPLENGTH / 16384];
+// Past MAPLENGTH a ROM runs from where it lies in the flash (the method of
+// mvancopp1's PiCOLECO fork): map_tbl has an address for every 512 bytes of the
+// file, in RAM for the first MAPLENGTH and in the flash, read past the XIP cache
+// with the flash clock raised to 120 MHz, for the rest.
+#define MAPMAX     (1024*1024L)
+static const unsigned char *map_tbl[MAPMAX / 512];
 static volatile uint32_t __not_in_flash("map") map_mask;   // 0 = flat 64K, else page mask
-static const unsigned char * volatile __not_in_flash("map") map_slot[3];
+static const unsigned char ** volatile __not_in_flash("map") map_slot[3];
+static bool map_flash;   // some pages are in the flash
 unsigned char nomefiles[32*25] = {0};
 char curPath[256] = "";
 char path[256];
@@ -174,7 +183,7 @@ void __not_in_flash_func(core1_main()) {
 		uint32_t d;
 		if (!map_mask || addr >= 0xC000) d = ROM[addr];
 		else if (addr < 0x400) d = ROM[addr];
-		else d = map_slot[addr >> 14][addr & 0x3FFF];
+		else d = map_slot[addr >> 14][(addr & 0x3FFF) >> 9][addr & 511];
 		gpio_put_masked(DATA_PIN_MASK, d << 16);
         
         // Sync: wait end of read from CPU Z80
@@ -186,7 +195,7 @@ void __not_in_flash_func(core1_main()) {
 	    	dataWrite = ((gpio_get_all() & DATA_PIN_MASK) >> 16);
         	if (addr >= 0xC000 || !map_mask) ROM[addr] = dataWrite;
 			if (addr >= 0xFFFD && map_mask)
-				map_slot[addr - 0xFFFD] = map_page[dataWrite & map_mask];
+				map_slot[addr - 0xFFFD] = map_tbl + ((dataWrite & map_mask) << 5);
         	// Sync: wait end of write from CPU Z80
 			while (!(gpio_get_all() & MEMW_PIN_MASK)); 
 		}
@@ -419,6 +428,20 @@ int read_directory(char *path) {
 }
 
 
+// Flash clock for pages served from the flash: 240 MHz system clock, flash at half of it.
+static void __no_inline_not_in_flash_func(flash_clkdiv)(uint32_t div) {
+	uint32_t ints = save_and_disable_interrupts();
+	ssi_hw->ssienr = 0; ssi_hw->baudr = div; ssi_hw->rx_sample_dly = 1; ssi_hw->ssienr = 1;
+	xip_ctrl_hw->flush = 1;
+	while (!(xip_ctrl_hw->stat & XIP_STAT_FLUSH_READY_BITS));
+	restore_interrupts(ints);
+}
+
+static void flash_fast(void) {
+	set_sys_clock_khz(240000, false);
+	flash_clkdiv(2);
+}
+
 /* load file in  ROM */
 
 int load_file(char *filename) {
@@ -455,16 +478,29 @@ int load_file(char *filename) {
 		// while the rest of the file is read.
 		uint32_t romLen = f_size(&fil);
 		uint32_t pages = 4;
-		while (pages * 16384 < (uint32_t)romLen && pages < MAPLENGTH / 16384) pages <<= 1;
-		for (int i = 0; i < MAPLENGTH / 16384; i++)
-			map_page[i] = i < 3 ? ROM + i * 16384 : files + (i - 3) * 16384;
-		for (int i = 0; i < 3; i++) map_slot[i] = map_page[i];
+		if (romLen > MAPMAX) romLen = MAPMAX;
+		while (pages * 16384 < romLen) pages <<= 1;
+		for (uint32_t i = 0; i < MAPMAX / 512; i++) {
+			uint32_t off = i * 512;
+			map_tbl[i] = off < 0xC000 ? ROM + off : off < MAPLENGTH ? files + (off - 0xC000) : ROM + 0xC000;
+		}
+		for (int i = 0; i < 3; i++) map_slot[i] = map_tbl + i * 32;
 		map_mask = pages - 1;
 		memcpy(ROM, dst, 0xC000);
 		memmove(dst, dst + 0xC000, 0x4000);
 		if (f_read(&fil, dst + 0x4000, IMGLENGTH - 0x4000, &br) != FR_OK)
 			goto closefile;
 		size += br;
+		for (uint32_t off = MAPLENGTH; off < romLen; off += 512) {
+			unsigned char b;
+			const uint8_t *at = 0;
+			if (f_lseek(&fil, off) == FR_OK && f_read(&fil, &b, 1, &br) == FR_OK && br == 1)
+				at = flash_fs_sector_xip(fil.sect);
+			if (!at) { size = 0; break; }
+			map_tbl[off >> 9] = at + (XIP_NOCACHE_NOALLOC_BASE - XIP_BASE);
+			map_flash = true;
+			size = off + 512;
+		}
 	}
 	br = size;
 
@@ -594,6 +630,7 @@ void LoadGame(){
   		reset(); 
 		if (romLen > 65536) {
 			memset(ROM + 0xC000, 0, 0x4000);
+			if (map_flash) flash_fast();
 		} else
 			memcpy(ROM,files,sizeof(ROM));
 		 in_menu = false; // <--- IL GIOCO PARTE, IL PICO ATTIVA IL FILTRO RIGIDO SU CEROM2!
