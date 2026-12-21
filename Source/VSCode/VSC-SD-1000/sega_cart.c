@@ -40,7 +40,7 @@
 #include "hardware/structs/timer.h"
 #include "hardware/structs/ssi.h"
 #include "hardware/structs/xip_ctrl.h"
-#include "rom.h"
+#include "menu_rom.h"
 #include "tusb.h"
 #include "ff.h"
 #include "fatfs_disk.h"
@@ -83,9 +83,11 @@ extern char __svc_code_start__[], __svc_code_end__[], __svc_code_source__[];
 
 typedef struct {
 	char isDir;
-	char long_filename[32];
+	char filename[13];
+	char long_filename[64];
+	uint32_t size;
 } DIR_ENTRY;
-#define MAX_ENTRIES 255
+#define MAX_ENTRIES 99
 
 SVC_BSS static DIR_ENTRY files[MAX_ENTRIES];
 SVC_BSS static char curPath[256];
@@ -454,6 +456,8 @@ static int entry_compare(const void* p1, const void* p2)
 {
 	const DIR_ENTRY* e1 = (const DIR_ENTRY*)p1;
 	const DIR_ENTRY* e2 = (const DIR_ENTRY*)p2;
+	if (!strcmp(e1->filename, "..")) return -1;
+	if (!strcmp(e2->filename, "..")) return 1;
 	if (e1->isDir && !e2->isDir) return -1;
 	else if (!e1->isDir && e2->isDir) return 1;
 	else return strcasecmp(e1->long_filename, e2->long_filename);
@@ -467,76 +471,438 @@ static int is_valid_file(char *filename) {
 		|| strcasecmp(ext, "SG") == 0 || strcasecmp(ext, "SC") == 0;
 }
 
+static char errorBuf[40];
+
 static int read_directory(char *dirpath) {
+	int ret = 0;
 	num_dir_entries = 0;
 	DIR_ENTRY *dst = files;
-	if (f_mount(&menu_fs, "", 1) != FR_OK) return 0;
-	if (f_opendir(&menu_dir, dirpath) == FR_OK) {
-		while (num_dir_entries < MAX_ENTRIES) {
-			if (f_readdir(&menu_dir, &fno) != FR_OK || fno.fname[0] == 0) break;
-			if (fno.fattrib & (AM_HID | AM_SYS)) continue;
-			dst->isDir = fno.fattrib & AM_DIR ? 1 : 0;
-			if (!dst->isDir && !is_valid_file(fno.fname)) continue;
-			strncpy(dst->long_filename, fno.fname, 31);
-			dst->long_filename[31] = 0;
-			dst++;
-			num_dir_entries++;
+
+	if (!fatfs_is_mounted())
+		mount_fatfs_disk();
+	if (f_mount(&menu_fs, "", 1) == FR_OK) {
+		if (f_opendir(&menu_dir, dirpath) == FR_OK) {
+			if (dirpath[0]) {      // not the root: the way back up comes first
+				dst->isDir = 1;
+				strcpy(dst->filename, "..");
+				strcpy(dst->long_filename, "..");
+				dst->size = 0;
+				dst++;
+				num_dir_entries++;
+			}
+			while (num_dir_entries < MAX_ENTRIES) {
+				if (f_readdir(&menu_dir, &fno) != FR_OK || fno.fname[0] == 0) break;
+				if (fno.fattrib & (AM_HID | AM_SYS)) continue;
+				dst->isDir = fno.fattrib & AM_DIR ? 1 : 0;
+				if (!dst->isDir && !is_valid_file(fno.fname)) continue;
+				strncpy(dst->long_filename, fno.fname, 63);
+				dst->long_filename[63] = 0;
+				dst->size = fno.fsize;
+				if (fno.altname[0])
+					strcpy(dst->filename, fno.altname);
+				else {	// no altname when lfn is 8.3
+					strncpy(dst->filename, fno.fname, 12);
+					dst->filename[12] = 0;
+				}
+				dst++;
+				num_dir_entries++;
+			}
+			f_closedir(&menu_dir);
 		}
-		f_closedir(&menu_dir);
+		else
+			strcpy(errorBuf, "Can't read directory");
+		f_mount(0, "", 1);
+		qsort(files, num_dir_entries, sizeof(DIR_ENTRY), entry_compare);
+		ret = 1;
+	}
+	else
+		strcpy(errorBuf, "Can't read flash memory");
+	return ret;
+}
+
+////////////////////////////////////////////////////////////////////////////////////
+//                     Menu
+////////////////////////////////////////////////////////////////////////////////////
+
+/*
+ MENU PROTOCOL (version 2, as on PiCOLECO-VR)
+ --------------------------------------------
+ The menu program (Source/CVBasic/menu.bas) writes a command to $B000
+ (MENU_CMD_*), having first written the entry it is about (1 = first on the
+ page) to $B001. Command $20+n asks for pages of n entries. We answer through
+ the info block at $A000 and then increment its sequence number, which is what
+ the menu waits for.
+
+   +0  'P','C'   present once the cart is ready
+   +2  2         protocol version
+   +3  sequence number
+   +4  status    0 ok, 1 = message at +96 is an error
+   +5  1 while a PC is connected over USB (kept up to date, no sequence change)
+   +6  page, pages (page counts from 0)
+   +8  entries on this page, entries in the directory (255 max)
+   +10 page as text, "1/3", 6 characters
+   +16 firmware version, 16 characters, zero padded
+   +32 build date, 16
+   +48 current directory, 48
+   +96 message, 31
+   +127 entry the menu should start on
+   +$A80 directory summary as text ("12 items, 14.9M free"), 32
+   +$AA0 settings from SD1000.CFG, +$AA4 12 bytes: keys 0-9, *, # that start a ROM
+   +128 up to 40 entries of 64 bytes:
+        +0  flags: 1 directory, 2 cannot be run (too big)
+        +1  size as text, 6 characters, right aligned
+        +7  type as text, 8 characters
+        +16 name, 48 characters, zero padded
+*/
+#define INFO        0xA000
+#define INFO_ENT(n) (INFO + 128 + (n) * 64)
+#define MENU_CMD    0xB000
+#define MENU_SEL    0xB001
+#define PAGE_MAX    40
+#define MENU_CMD_HELLO  6           // menu -> cart: "I have just been started"
+static int page_len = 20;       // entries per page: the menu says how many it shows
+
+// settings from SD1000.CFG (see menu_config)
+#define OPT_COL40 1
+#define OPT_ROW24 2
+#define OPT_NOTITLE 4
+#define OPT_NOEXT 16
+#define OPT_BIG 32        // ROMs over 256k, served from flash
+static uint8_t menu_opts;
+static uint8_t vdp_kind, vdp_ver;     // as the menu reports them: 1 TMS9928A, 2 F18A, 3 PICO9918; its firmware version
+static int lastpos;
+
+static const char *menu_msg;        // error to show with the next answer
+static uint32_t free_kb;            // free space on the cart, from the last listing
+SVC_BSS static FATFS probe_fs;
+SVC_BSS static FIL probe_fil;
+
+static void utoa_dec(char *dst, unsigned v) {    // sprintf("%d") without dragging printf in
+	char tmp[10];
+	int n=0;
+	do { tmp[n++] = '0' + (v % 10); v /= 10; } while (v);
+	while (n) *dst++ = tmp[--n];
+	*dst = 0;
+}
+
+// A ROM over 256k that can be run from flash: big_roms=on
+static bool big_ok(uint32_t size) {
+	return (menu_opts & OPT_BIG) && size <= ROM_MAX;
+}
+static void put_field(unsigned char *d, const char *s, int n) {
+	int i = 0;
+	for (; i < n && s[i]; i++) d[i] = s[i];
+	for (; i < n; i++) d[i] = 0;
+}
+
+static void put_right(unsigned char *d, const char *s, int n) {
+	int len = strlen(s);
+	memset(d, ' ', n);
+	if (len > n) len = n;
+	memcpy(d + n - len, s, len);
+}
+
+// entries da..a-1 of the directory become the page the menu shows
+static void filelist(DIR_ENTRY* en, int da, int a)
+{
+	char txt[12];
+	if (a > num_dir_entries) a = num_dir_entries;
+	int n = a - da;
+	if (n > page_len) n = page_len;
+	memset(&ROM[INFO_ENT(0)], 0, PAGE_MAX * 64);
+	if (f_mount(&probe_fs, "", 1) == FR_OK) {
+		DWORD ncl; FATFS *fs;
+		if (f_getfree("", &ncl, &fs) == FR_OK) free_kb = ncl * fs->csize / 2;
+		f_mount(0, "", 1);
+	}
+	for (int i = 0; i < n; i++) {
+		DIR_ENTRY *e = &en[da + i];
+		unsigned char *d = &ROM[INFO_ENT(i)];
+		const char *type = "";
+		if (e->isDir) {
+			d[0] = 1;
+			put_right(d + 1, strcmp(e->filename, "..") ? "<DIR>" : "<UP>", 6);
+		} else {
+			utoa_dec(txt, (e->size + 1023) / 1024);
+			strcat(txt, "K");
+			put_right(d + 1, txt, 6);
+			if (e->size > ROM_SIZE) {
+				if (big_ok(e->size)) type = "Mapper"; else { d[0] = 2; type = "TOO BIG"; }
+			}
+			else if (e->size <= 48 * 1024) type = "ROM";
+			else type = "Mapper";
+		}
+		put_field(d + 7, type, 8);
+		if (!e->isDir && (menu_opts & OPT_NOEXT)) {     // the name without .sg / .sc / .rom / .bin
+			char nm[64];
+			strcpy(nm, e->long_filename);
+			char *dot = strrchr(nm, '.');
+			if (dot && dot != nm) *dot = 0;
+			put_field(d + 16, nm, 48);
+		} else
+		put_field(d + 16, e->long_filename, 48);
+	}
+}
+
+// The list area of the 80-column menu, ready drawn: page_len rows of 80
+// characters at $8000 and their colours at $9000, which the menu copies to the
+// VDP in one go (building them a character at a time in BASIC takes seconds).
+// Layout, character codes and colours must match menu.bas.
+#define LIST_CHARS  0x8000
+#define LIST_ATTRS  0x9000
+static void render_list(int n) {
+	int total = num_dir_entries;
+	int thumb0 = 0, thumb1 = page_len - 1;
+	if (total > page_len) {
+		thumb0 = fileda * page_len / total;
+		thumb1 = thumb0 + page_len * page_len / total;
+	}
+	for (int i = 0; i < page_len; i++) {
+		unsigned char *ch = &ROM[LIST_CHARS + i * 80];
+		unsigned char *at = &ROM[LIST_ATTRS + i * 80];
+		unsigned char *e = &ROM[INFO_ENT(i)];
+		unsigned char colour = 0xE4;                    // grey on dark blue
+		memset(ch, ' ', 80);
+		if (i < n) {
+			for (int k = 0; k < 48; k++) ch[3 + k] = (e[16 + k] >= 32 && e[16 + k] < 127) ? e[16 + k] : ' ';
+			memcpy(ch + 55, e + 1, 6);
+			for (int k = 0; k < 8; k++) ch[65 + k] = e[7 + k] ? e[7 + k] : ' ';
+			if (e[0] & 1) { colour = 0xB4; ch[1] = 13; ch[2] = 14; }  // directory: light yellow, with a folder beside it
+			if (e[0] & 2) colour = 0x54;                // cannot run: light blue
+			e[0] &= 3; e[15] = 0;
+		} else if (n == 0 && i == 1)
+			memcpy(ch + 3, "(no ROMs here)", 14);
+		ch[0] = 2;                                      // window border
+		ch[79] = total <= page_len ? 2 : (i >= thumb0 && i <= thumb1) ? 8 : 7;   // border / scroll bar
+		memset(at, colour, 80);
+		at[0] = at[79] = 0xE4;
+	}
+}
+
+// Where the menu was, kept in RAM that a reset of the cart does not clear but
+// that does not survive power off.
+static struct {
+	uint32_t magic;
+	uint16_t fileda;
+	uint8_t sel, sum;
+	char path[80];
+} keep __attribute__((section(".uninitialized_data")));
+#define KEEP_MAGIC 0x53444B31
+static uint8_t keep_sel;
+
+static uint8_t keep_sum(void) {
+	uint8_t s = 0x5A + keep.fileda + (keep.fileda >> 8) + keep.sel;
+	for (unsigned i = 0; i < sizeof(keep.path); i++) s += keep.path[i];
+	return s;
+}
+static void keep_save(void) {
+	keep.magic = 0;
+	if (strlen(curPath) >= sizeof(keep.path)) return;
+	memset(keep.path, 0, sizeof(keep.path));
+	strcpy(keep.path, curPath);
+	keep.fileda = fileda;
+	keep.sel = keep_sel;
+	keep.sum = keep_sum();
+	keep.magic = KEEP_MAGIC;
+}
+// (call with the service zone alive and empty)
+static void keep_restore(void) {
+	keep_sel = 0;
+	if (keep.magic != KEEP_MAGIC || keep.sum != keep_sum() || keep.path[sizeof(keep.path) - 1]) return;
+	strcpy(curPath, keep.path);
+	fileda = keep.fileda;
+	keep_sel = keep.sel;
+}
+
+static void text_add(char *d, const char *s) { strcat(d, s); }
+static void text_num(char *d, unsigned v) { utoa_dec(d + strlen(d), v); }
+
+// Details of the selected entry for the menu's panel: three rows of 80
+// characters at $9D00 (only shown with 48 rows).
+#define DETAIL_CHARS 0x9D00
+SVC_BSS static unsigned char crc_buf[512];
+static uint32_t crc32_update(uint32_t c, const unsigned char *p, int n) {
+	static const uint32_t t[16] = {
+		0x00000000,0x1DB71064,0x3B6E20C8,0x26D930AC,0x76DC4190,0x6B6B51F4,0x4DB26158,0x5005713C,
+		0xEDB88320,0xF00F9344,0xD6D6A3E8,0xCB61B38C,0x9B64C2B0,0x86D3D2D4,0xA00AE278,0xBDBDF21C };
+	while (n--) { c ^= *p++; c = t[c & 15] ^ (c >> 4); c = t[c & 15] ^ (c >> 4); }
+	return c;
+}
+static void detail_row(int row, const char *s) {
+	unsigned char *d = &ROM[DETAIL_CHARS + row * 80];
+	int i = 0;
+	memset(d, ' ', 80);
+	for (; s[i] && i < 76; i++) d[2 + i] = (s[i] >= 32 && s[i] < 127) ? s[i] : ' ';
+	d[0] = d[79] = 2;
+}
+
+// SD1000.CFG in the root of the cart, one setting to a line:
+//   columns=40        the 40 column menu on an F18A / PICO9918 too
+//   rows=24           80x24 on a PICO9918 that could do 80x48
+//   title=off         no title screen
+//   extensions=off    list names without .sg / .sc / .rom / .bin
+//   big_roms=on       ROMs over 256k too (served from flash)
+//   key1=Games/x.sg   key 1 (also 0-9, * and #) starts that ROM, from the title or the menu
+// Anything else is ignored (so # starts a comment).
+static bool cfg_stale = true;
+static uint16_t key_mask;
+SVC_BSS static char key_path[12][80];
+SVC_BSS static char cfg_buf[1536];
+static bool cfg_is(const char *v, const char *want) {
+	for (; *want; v++, want++) if ((*v | 0x20) != *want) return false;
+	return *v == 0;
+}
+static void menu_config(void) {
+	UINT br = 0;
+	cfg_stale = false;
+	menu_opts = 0;
+	key_mask = 0;
+	if (f_mount(&probe_fs, "", 1) != FR_OK) return;
+	if (f_open(&probe_fil, "SD1000.CFG", FA_READ) == FR_OK) {
+		f_read(&probe_fil, cfg_buf, sizeof(cfg_buf) - 1, &br);
+		f_close(&probe_fil);
+		cfg_buf[br] = 0;
+		for (char *line = cfg_buf, *next; line && *line; line = next) {
+			next = strchr(line, '\n');
+			if (next) *next++ = 0;
+			char *eq = strchr(line, '=');
+			if (!eq) continue;
+			// key: lower case, no blanks. value: blanks trimmed from both ends
+			char *k = line, *ke = eq, *v = eq + 1, *ve = v + strlen(v);
+			while (*k == ' ' || *k == '\t') k++;
+			while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
+			*ke = 0;
+			for (char *q = k; *q; q++) if (*q >= 'A' && *q <= 'Z') *q += 32;
+			while (*v == ' ' || *v == '\t') v++;
+			while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == '\r')) ve--;
+			*ve = 0;
+			if (!strcmp(k, "columns") && cfg_is(v, "40")) menu_opts |= OPT_COL40;
+			else if (!strcmp(k, "rows") && cfg_is(v, "24")) menu_opts |= OPT_ROW24;
+			else if (!strcmp(k, "title") && cfg_is(v, "off")) menu_opts |= OPT_NOTITLE;
+			else if (!strcmp(k, "extensions") && cfg_is(v, "off")) menu_opts |= OPT_NOEXT;
+			else if (!strcmp(k, "big_roms") && cfg_is(v, "on")) menu_opts |= OPT_BIG;
+			else if (!strncmp(k, "key", 3) && k[3] && !k[4] && *v) {
+				int n = k[3] >= '0' && k[3] <= '9' ? k[3] - '0' : k[3] == '*' ? 10 : k[3] == '#' ? 11 : -1;
+				if (*v == '/') v++;
+				if (n >= 0 && strlen(v) < sizeof(key_path[0])) { strcpy(key_path[n], v); key_mask |= 1 << n; }
+			}
+		}
 	}
 	f_mount(0, "", 1);
-	qsort(files, num_dir_entries, sizeof(DIR_ENTRY), entry_compare);
-	return 1;
 }
+int cart_menu_opts(void) { return menu_opts; }
 
-////////////////////////////////////////////////////////////////////////////////////
-//                     Menu (the original SD-1000 menu and its mailbox)
-////////////////////////////////////////////////////////////////////////////////////
-/*
- The menu program writes a command to 50000 and its parameter to 50001, and
- waits for 49999 to read 1. The list is at 50002 (20 names of 32), a directory
- flag for each at 51000, and from/to/total at 51030.
-*/
-#define MB_DONE  49999
-#define MB_CMD   50000
-#define MB_PARAM 50001
-#define MB_LIST  50002
-#define MB_DIRS  51000
-
-static void filelist(int da, int a)
-{
-	char name[40];
-	memset(&ROM[MB_LIST], 0, 32*20);
-	for (int n = 0; n < (a-da); n++) {
-		memset(name, 0, sizeof(name));
-		if (files[n+da].isDir) { strcpy(name, "DIR->"); ROM[MB_DIRS+n] = 1; }
-		else ROM[MB_DIRS+n] = 0;
-		strncat(name, files[n+da].long_filename, 31);
-		for (int i = 0; i < 31; i++) {
-			unsigned char c = name[i];
-			ROM[MB_LIST+i+(n*32)] = c <= 20 ? 32 : c;
-		}
+static void render_detail(int numfile) {
+	static const char hex[] = "0123456789ABCDEF";
+	char txt[100];
+	DIR_ENTRY *e = files + numfile;
+	detail_row(0, ""); detail_row(1, ""); detail_row(2, "");
+	if (numfile < 0 || numfile >= num_dir_entries) return;
+	strcpy(txt, "Name:   "); text_add(txt, e->long_filename);
+	detail_row(0, txt);
+	if (e->isDir) {
+		detail_row(1, strcmp(e->filename, "..") ? "Folder" : "Back to the folder above");
+		return;
 	}
-	ROM[51030]=da; ROM[51031]=a; ROM[51032]=num_dir_entries;
+	uint32_t crc = 0xFFFFFFFF, done = 0;
+	UINT br = 0;
+	bool ok = false;
+	strcpy(path, curPath); strcat(path, "/"); strcat(path, e->filename);
+	if (f_mount(&probe_fs, "", 1) == FR_OK) {
+		if (f_open(&probe_fil, path, FA_READ) == FR_OK) {
+			ok = true;
+			while (done < e->size) {
+				if (f_read(&probe_fil, crc_buf, sizeof(crc_buf), &br) != FR_OK || !br) { ok = false; break; }
+				crc = crc32_update(crc, crc_buf, br);
+				done += br;
+			}
+			f_close(&probe_fil);
+			strcpy(txt, "Size:   "); text_num(txt, e->size); text_add(txt, " bytes     Type: ");
+			text_add(txt, e->size > ROM_SIZE ? (big_ok(e->size) ? "Sega mapper, partly from flash" : "too big for this cart (256K max)") :
+			              e->size <= 48 * 1024 ? "ROM" : "Sega mapper");
+			if (ok) {
+				char *p = txt + strlen(txt);
+				crc = ~crc;
+				strcpy(p, "     CRC32: "); p += 12;
+				for (int i = 28; i >= 0; i -= 4) *p++ = hex[(crc >> i) & 15];
+				*p = 0;
+			}
+			detail_row(1, txt);
+		}
+		f_mount(0, "", 1);
+	}
 }
 
-static void menu_page(int tipo) {   // 1 = start, 2 = next page, 3 = previous page
-	int maxfile = 20;
-	if (tipo == 1) {
-		read_directory(curPath);
-		fileda = 0;
-		if (maxfile > num_dir_entries) maxfile = num_dir_entries;
-		filea = fileda + maxfile;
-		filelist(fileda, filea);
-	} else if (tipo == 2 && filea < num_dir_entries) {
-		if (filea + maxfile > num_dir_entries) maxfile = num_dir_entries - filea;
-		fileda = filea;
-		filea = fileda + maxfile;
-		filelist(fileda, filea);
-	} else if (tipo == 3 && fileda >= 20) {
-		fileda -= 20;
-		filea = fileda + 20;
-		filelist(fileda, filea);
+// Everything else in the info block, then tell the menu its answer is ready.
+static void menu_done(void) {
+	unsigned char *b = &ROM[INFO];
+	char txt[16];
+	int n = (filea > num_dir_entries ? num_dir_entries : filea) - fileda;
+	int pages = (num_dir_entries + page_len - 1) / page_len;
+	if (n < 0) n = 0;
+	if (pages < 1) pages = 1;
+	if (cfg_stale) menu_config();
+	ROM[INFO + 0xAA0] = menu_opts;
+	for (int k = 0; k < 12; k++) ROM[INFO + 0xAA4 + k] = (key_mask >> k) & 1;     // keys that start a ROM
+	b[2] = 2;
+	b[4] = menu_msg ? 1 : 0;
+	b[6] =  fileda / page_len;
+	b[7] = pages;
+	b[8] = n;
+	b[9] = num_dir_entries > 255 ? 255 : num_dir_entries;
+	utoa_dec(txt,  fileda / page_len + 1);
+	strcat(txt, "/");
+	utoa_dec(txt + strlen(txt), pages);
+	put_right(b + 10, txt, 6);
+	put_field(b + 16, PICOLECO_VERSION, 16);
+	put_field(b + 32, __DATE__, 16);
+	put_field(b + 48, curPath[0] ? curPath : "/", 48);
+	put_field(b + 96, menu_msg ? menu_msg : "", 31);
+	menu_msg = 0;
+	b[127] = keep_sel;                  // entry to start on
+	{	// "12 items, 14.9M free" for the window's bottom border
+		char t[40];
+		t[0] = 0;
+		text_num(t, num_dir_entries - (curPath[0] ? 1 : 0));
+		text_add(t, " items, ");
+		text_num(t, free_kb / 1024); text_add(t, ".");
+		text_num(t, (free_kb % 1024) * 10 / 1024);
+		text_add(t, "M free");
+		put_field(&ROM[INFO + 0xA80], t, 32);
+	}
+	keep_save();
+	render_list(n);
+	b[0] = 'P'; b[1] = 'C';
+	b[3]++;
+}
+
+static void menu_list(int tipo) { // 1=start,2=next page, 3=prev page
+	int maxfile=0;
+	if (cfg_stale) menu_config();   // the settings decide how names are listed
+	switch (tipo) {
+	case 1:
+		if (!read_directory(curPath)) menu_msg = errorBuf;
+		if (fileda>=num_dir_entries) fileda=0;
+		filea=fileda+page_len;
+		if (filea>num_dir_entries) filea=num_dir_entries;
+		filelist(files,fileda,filea);
+		break;
+	case 2:
+		if (filea<num_dir_entries) {
+			maxfile=page_len;
+			if ((filea+maxfile)>num_dir_entries) maxfile=num_dir_entries-filea;
+			fileda=filea;
+			filea=fileda+maxfile;
+			filelist(files,fileda,filea);
+		}
+		break;
+	case 3:
+		if (fileda>=page_len) {
+			fileda=fileda-page_len;
+			filea=fileda+page_len;
+			filelist(files,fileda,filea);
+		}
+		break;
 	}
 }
 
@@ -548,62 +914,147 @@ static void dir_up(void) {
 	}
 }
 
+// returns 1 when a game was started, 0 when we are still in the menu
+static int load_game(void) {
+	int numfile = ROM[MENU_SEL] + fileda - 1;
+	DIR_ENTRY *entry = files;
+
+	if (numfile<0 || numfile>=num_dir_entries) return 0;
+	entry += numfile;
+	keep_sel = entry->isDir ? 0 : numfile - fileda;
+	if (!entry->isDir) keep_save();
+	if (entry->isDir && !strcmp(entry->filename, "..")) {
+		// up a directory, back to the page we came from
+		dir_up();
+		fileda=lastpos;
+		lastpos=0;
+		menu_list(1);
+		return 0;
+	}
+	if (entry->isDir) {
+		if (strlen(curPath) + 14 >= sizeof(curPath)) return 0;
+		lastpos=fileda;
+		strcat(curPath, "/");
+		strcat(curPath, entry->filename);
+		fileda=0;
+		menu_list(1);
+		return 0;
+	}
+	if (entry->size > ROM_SIZE && !big_ok(entry->size)) {
+		menu_msg = (menu_opts & OPT_BIG) ? "TOO BIG (1M MAX)" : "TOO BIG (256K MAX)";
+		return 0;
+	}
+	// open by the 8.3 name: it always fits
+	strcpy(path, curPath);
+	strcat(path, "/");
+	strcat(path, entry->filename);
+	cart_launch(path);              // (back in the menu if that fails)
+	return 1;
+}
+
 static void menu_image(void) {
 	memset(ROM, 0, FLAT_SIZE);
-	memcpy(ROM, _actest, sizeof(_actest));
+	memcpy(ROM, menu_rom, sizeof(menu_rom));
 	map_mask = 0;
 	rom_mapper = 0;
 	romsize = 0;
 }
 
-// (console parked) put the menu in and start it
+void cart_hw(int out[4]) { out[0] = vdp_kind; out[1] = vdp_ver; out[2] = page_len; out[3] = free_kb; }
+
+// (console parked) put the menu in, fill in the first directory page and start it
 static void cart_start_menu(void) {
 	big_pending = false;
 	map_mask = 0;
 	flash_fast(false);
+	if (svc_active) svc_leave();        // forget whatever the menu was looking at
 	svc_enter();
-	curPath[0] = 0;
 	menu_image();
+	fileda=0;
+	lastpos=0;
+	curPath[0]=0;
+	keep_restore();
 	cart_state = CART_MENU;
+	menu_list(1);
+	if (curPath[0] && num_dir_entries == 0) {   // that folder is gone
+		curPath[0]=0; fileda=0; keep_sel=0;
+		menu_list(1);
+	}
+	menu_done();        // the menu waits for this before it reads the list
 	cart_unpark();
 }
 
-static void menu_select(void) {
-	int numfile = ROM[MB_PARAM] + fileda - 1;
-	if (numfile < 0 || numfile >= num_dir_entries) { ROM[MB_DONE] = 1; return; }
-	if (files[numfile].isDir) {
-		if (strlen(curPath) + strlen(files[numfile].long_filename) + 2 < sizeof(curPath)) {
-			strcat(curPath, "/");
-			strcat(curPath, files[numfile].long_filename);
-		}
-		menu_page(1);
-		ROM[MB_DONE] = 1;
-		return;
-	}
-	strcpy(path, curPath);
-	strcat(path, "/");
-	strcat(path, files[numfile].long_filename);
-	memset(&ROM[MB_LIST], 0, 256);
-	strncpy((char *)&ROM[MB_LIST], path, 255);
-	usb_sleep_ms(700);              // the menu shows the name and gets out of the way
-	cart_launch(path);              // (back in the menu if that fails)
+// The PC changed something on the cart (USB drive write, "put", "rm"): once
+// it has been quiet for a moment, list the directory again. The menu notices
+// the new sequence number and redraws.
+static bool fs_dirty;
+static absolute_time_t fs_dirty_at;
+void cart_fs_changed(void) {
+	fs_dirty = true;
+	fs_dirty_at = get_absolute_time();
 }
 
 static void menu_task(void) {
-	int cmd = ROM[MB_CMD];
-	if (!cmd) return;
-	ROM[MB_CMD] = 0;
-	switch (cmd) {
-	case 1: menu_page(1); ROM[MB_DONE] = 1; break;      // read file list
-	case 2: menu_select(); break;                       // run file / open directory
-	case 3: menu_page(2); ROM[MB_DONE] = 1; break;      // next page
-	case 4: menu_page(3); ROM[MB_DONE] = 1; break;      // previous page
-	case 5: dir_up(); menu_page(1); ROM[MB_DONE] = 1; break;
+	ROM[INFO + 5] = usb_connected();    // the menu shows a USB plug while a PC is connected
+	if (fs_dirty && absolute_time_diff_us(fs_dirty_at, get_absolute_time()) > 1500000) {
+		fs_dirty = false;
+		menu_list(1);      // same page if it still exists
+		menu_done();
 	}
-}
 
-void cart_fs_changed(void) {
-	// (the original menu has no way to be told)
+	// (core1 writes this behind the compiler's back)
+	int cmd = *(volatile unsigned char *)&ROM[MENU_CMD];
+	if (!cmd) return;
+	ROM[MENU_CMD] = 0;
+	switch (cmd) {
+	case MENU_CMD_HELLO:  // the menu was restarted (console reset button): same place
+		vdp_kind = 0; vdp_ver = 0;
+		cfg_stale = true;
+		menu_list(1);
+		break;
+	case 1:               // read file list
+		fileda=0;
+		keep_sel=0;
+		menu_list(1);
+		break;
+	default:
+		if (cmd >= 0x60 && cmd < 0x6C) {            // a key that SD1000.CFG gives a ROM
+			if (!(key_mask & (1 << (cmd - 0x60)))) { ROM[INFO + 3]++; return; }
+			cart_launch(key_path[cmd - 0x60]);      // (the console comes back to the menu if that fails)
+			return;
+		}
+		if (cmd >= 0x50 && cmd <= 0x52) { vdp_kind = cmd - 0x4F; ROM[INFO + 3]++; return; }   // which VDP
+		if (cmd >= 0x80) { vdp_ver = cmd & 0x7F; ROM[INFO + 3]++; return; }                   // PICO9918 firmware
+		if (cmd <= 0x20 || cmd > 0x20 + PAGE_MAX) return;
+		page_len = cmd - 0x20;      // the menu's page size
+		fileda -= fileda % page_len;
+		menu_list(1);
+		break;
+	case 7:               // details of the selection, for the panel
+		keep_sel=ROM[MENU_SEL]-1;
+		render_detail(keep_sel+fileda);
+		keep_save();
+		ROM[INFO + 3]++;
+		return;
+	case 2:               // run / open the selection
+		if (load_game()) return;     // the console is no longer in this menu
+		break;
+	case 3:               // next page
+		keep_sel=0;
+		menu_list(2);
+		break;
+	case 4:               // previous page
+		keep_sel=0;
+		menu_list(3);
+		break;
+	case 5:               // up a directory, back to the page we came from
+		dir_up();
+		fileda=lastpos;
+		lastpos=0;
+		menu_list(1);
+		break;
+	}
+	menu_done();
 }
 
 ////////////////////////////////////////////////////////////////////////////////////
@@ -782,8 +1233,6 @@ int cart_flashtest(uint32_t khz, uint32_t div, uint32_t dly, uint32_t passes, ui
 }
 void cart_parktest(uint32_t n1, uint32_t n2, uint32_t *got1, uint32_t *got2) { (void)n1; (void)n2; *got1 = *got2 = 0; }
 void cart_boot_stats(uint32_t out[4]) { out[0] = out[1] = out[2] = out[3] = 0; }
-void cart_hw(int out[4]) { out[0] = out[1] = out[2] = out[3] = 0; }
-int cart_menu_opts(void) { return 0; }
 int cart_sgm(void) { return 0; }
 uint32_t cart_boot_trace(const uint32_t **buf) { *buf = 0; return 0; }
 
