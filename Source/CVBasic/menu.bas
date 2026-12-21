@@ -590,6 +590,7 @@ draw_page:	PROCEDURE
 	' ------------------------------------------------------------------
 vdp_detect:	PROCEDURE
 	VDP(1) = $82			' blank, interrupt off
+	VDP(57) = $00			' ends a V9938 hybrid session, which takes the unlock writes as its own
 	VDP(57) = $1C			' unlock F18A mode...
 	VDP(57) = $1C			' ...takes two writes
 	VDP(50) = $C0			' first: whatever a game left behind, registers and palette as at power on
