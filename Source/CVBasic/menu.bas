@@ -592,6 +592,11 @@ vdp_detect:	PROCEDURE
 	VDP(1) = $82			' blank, interrupt off
 	VDP(57) = $1C			' unlock F18A mode...
 	VDP(57) = $1C			' ...takes two writes
+	VDP(50) = $C0			' first: whatever a game left behind, registers and palette as at power on
+	FOR #t = 0 TO 4000 : NEXT #t
+	VDP(1) = $82
+	VDP(57) = $1C
+	VDP(57) = $1C
 	VDP(15) = 1			' status register 1: identity
 	c = USR RDVST			' (on a real 9918 this read clears the flags that could fake it)
 	c = USR RDVST
