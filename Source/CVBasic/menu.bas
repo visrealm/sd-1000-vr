@@ -286,8 +286,9 @@ wait_key:	PROCEDURE
 	' the menu (the game did not start), menu_back unlocks it and redraws.
 vdp_relock:	PROCEDURE
 	IF pico_ver THEN
-		VDP(50) = $C0		' reset all registers and the palette, which locks it
-		FOR #t = 0 TO 4000 : NEXT #t
+		VDP(50) = $00		' no colour per character
+		VDP(0) = $00		' 40 columns, 24 rows
+		VDP(57) = $00		' any other value than the unlock locks it
 	END IF
 	END
 
