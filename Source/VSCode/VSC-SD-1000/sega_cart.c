@@ -125,7 +125,15 @@
 char RBLo,RBHi;
 #define BINLENGTH  65536L
 unsigned char ROM[BINLENGTH];
-unsigned char files[256*256] = {0};
+// Directory entries in the menu, then the ROM being loaded. A ROM over 64K is
+// served through the Sega mapper (16K pages, registers at $FFFD-$FFFF): pages
+// 0-2 sit in ROM[0..0xBFFF], the rest stay here, RAM is ROM[0xC000..].
+#define MAPLENGTH  (128*1024L)
+#define IMGLENGTH  (MAPLENGTH - 0xC000)
+unsigned char files[IMGLENGTH] = {0};
+static const unsigned char * __not_in_flash("map") map_page[MAPLENGTH / 16384];
+static volatile uint32_t __not_in_flash("map") map_mask;   // 0 = flat 64K, else page mask
+static const unsigned char * volatile __not_in_flash("map") map_slot[3];
 unsigned char nomefiles[32*25] = {0};
 char curPath[256] = "";
 char path[256];
@@ -163,7 +171,11 @@ void __not_in_flash_func(core1_main()) {
 
     if (!(pins & MEMR_PIN_MASK)) {
         SET_DATA_MODE_OUT;
-		gpio_put_masked(DATA_PIN_MASK, ROM[addr] << 16);
+		uint32_t d;
+		if (!map_mask || addr >= 0xC000) d = ROM[addr];
+		else if (addr < 0x400) d = ROM[addr];
+		else d = map_slot[addr >> 14][addr & 0x3FFF];
+		gpio_put_masked(DATA_PIN_MASK, d << 16);
         
         // Sync: wait end of read from CPU Z80
         //while (!(gpio_get_all() & MEMR_PIN_MASK));  // removed for compatibility with Mark III
@@ -173,6 +185,8 @@ void __not_in_flash_func(core1_main()) {
 		if ((1)) { //little delay to fix Golgo 13 & Ninja Princess
 	    	dataWrite = ((gpio_get_all() & DATA_PIN_MASK) >> 16);
         	ROM[addr] = dataWrite;
+			if (addr >= 0xFFFD && map_mask)
+				map_slot[addr - 0xFFFD] = map_page[dataWrite & map_mask];
         	// Sync: wait end of write from CPU Z80
 			while (!(gpio_get_all() & MEMW_PIN_MASK)); 
 		}
@@ -429,11 +443,21 @@ int load_file(char *filename) {
 
 	unsigned char *dst = &files[0];
 	int bytes_to_read = 64 * 1024;
+	memset(dst, 0, IMGLENGTH);
 	// read the file to SRAM
 	if (f_read(&fil, dst, bytes_to_read, &br) != FR_OK) {
 		goto closefile;
 	}
 	size += br;
+	if (f_size(&fil) > 64 * 1024) {
+		// mapper ROM: first three pages to their home, the rest follows here
+		memcpy(ROM, dst, 0xC000);
+		memmove(dst, dst + 0xC000, 0x4000);
+		if (f_read(&fil, dst + 0x4000, IMGLENGTH - 0x4000, &br) != FR_OK)
+			goto closefile;
+		size += br;
+	}
+	br = size;
 
 	
 closefile:
@@ -555,11 +579,20 @@ void LoadGame(){
 		ROM[50000]=5;
 		sleep_ms(540);
   		reset();
-        load_file(path);  // load rom in files[]
+        romLen = load_file(path);  // load rom in files[]
         //load_file("/B/Bank Panic (JP).sg");
 	
   		reset(); 
-		memcpy(ROM,files,sizeof(ROM));
+		if (romLen > 65536) {
+			uint32_t pages = 4;
+			while (pages * 16384 < (uint32_t)romLen && pages < MAPLENGTH / 16384) pages <<= 1;
+			for (int i = 0; i < MAPLENGTH / 16384; i++)
+				map_page[i] = i < 3 ? ROM + i * 16384 : files + (i - 3) * 16384;
+			for (int i = 0; i < 3; i++) map_slot[i] = map_page[i];
+			memset(ROM + 0xC000, 0, 0x4000);
+			map_mask = pages - 1;
+		} else
+			memcpy(ROM,files,sizeof(ROM));
 		 in_menu = false; // <--- IL GIOCO PARTE, IL PICO ATTIVA IL FILTRO RIGIDO SU CEROM2!
 
 		 reset(); 
