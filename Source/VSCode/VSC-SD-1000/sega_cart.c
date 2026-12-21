@@ -179,12 +179,18 @@ void __not_in_flash_func(core1_main()) {
     addr = pins & BUS_PIN_MASK;
 
     if (!(pins & MEMR_PIN_MASK)) {
+		if (map_mask && addr >= 0x400 && addr < 0xC000) {
+			// a page may be in the flash and slow to read: fetch first, then drive
+			// the bus and hold it until the console ends the read
+			uint32_t d = map_slot[addr >> 14][(addr & 0x3FFF) >> 9][addr & 511];
+			gpio_put_masked(DATA_PIN_MASK, d << 16);
+			SET_DATA_MODE_OUT;
+			while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
+			SET_DATA_MODE_IN;
+			continue;
+		}
         SET_DATA_MODE_OUT;
-		uint32_t d;
-		if (!map_mask || addr >= 0xC000) d = ROM[addr];
-		else if (addr < 0x400) d = ROM[addr];
-		else d = map_slot[addr >> 14][(addr & 0x3FFF) >> 9][addr & 511];
-		gpio_put_masked(DATA_PIN_MASK, d << 16);
+		gpio_put_masked(DATA_PIN_MASK, ROM[addr] << 16);
         
         // Sync: wait end of read from CPU Z80
         //while (!(gpio_get_all() & MEMR_PIN_MASK));  // removed for compatibility with Mark III
