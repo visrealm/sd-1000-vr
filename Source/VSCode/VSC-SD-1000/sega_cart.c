@@ -268,37 +268,58 @@ static void __not_in_flash_func(serve_mapper)(void) {
 
 // Sega mapper with pages in the flash: slow to read, so the byte is fetched as
 // soon as the address has settled, before MREQ falls.
+// a word of a flash page: one uncached read fetches 4 bytes anyway
+static inline uint32_t flash_word(uintptr_t e, uint32_t w) {
+	uint32_t o = w & (PAGE - 1);
+	return ((const uint32_t *)((const uint8_t **)(e - 1))[o >> 9])[(o & 511) >> 2];
+}
+
+// Pages in flash are kept a word at a time: the word being run, the next one
+// (fetched as soon as the word before it is in use), and the word at whatever
+// address the Z80 puts out before it asks (a jump's target).
 static void __not_in_flash_func(serve_mapper_flash)(void) {
 	uintptr_t slot[4];
-	uint32_t pins, addr, mask = map_mask, pre_addr = ~0u, pre_val = 0;
+	uint32_t pins, addr, mask = map_mask;
+	uint32_t cur_w = ~0u, cur = 0, nxt_w = ~0u, nxt = 0, pre_w = ~0u, pre = 0;
 	for (int i = 0; i < 3; i++) slot[i] = map_page[i];
 	while (1) {
 		while ((pins = gpio_get_all()) & MREQ_PIN_MASK) {
-			uint32_t a = pins & BUS_PIN_MASK;
-			if (a != pre_addr && a < RAM_AT && (slot[a >> 14] & 1)
-			    && (gpio_get_all() & (BUS_PIN_MASK | MREQ_PIN_MASK)) == (a | MREQ_PIN_MASK)) {
-				uint32_t o = a & (PAGE - 1);
-				pre_val = ((const uint8_t **)(slot[a >> 14] - 1))[o >> 9][o & 511];
-				pre_addr = a;
+			uint32_t w = pins & BUS_PIN_MASK & ~3u;
+			if (w != cur_w && w != nxt_w && w != pre_w && w < RAM_AT && (slot[w >> 14] & 1)
+			    && (gpio_get_all() & ((BUS_PIN_MASK & ~3u) | MREQ_PIN_MASK)) == (w | MREQ_PIN_MASK)) {
+				pre = flash_word(slot[w >> 14], w);
+				pre_w = w;
 			}
 		}
 		addr = pins & BUS_PIN_MASK;
 		if (!(pins & MEMR_PIN_MASK)) {
 			uintptr_t e = slot[(addr >> 14) & 3];
-			uint32_t o = addr & (PAGE - 1), d;
+			uint32_t d, w = addr & ~3u;
 			if (addr >= RAM_AT) d = MAP_RAM[addr & MAP_RAM_MASK];
-			else if (!(e & 1)) d = ((const uint8_t *)e)[o];
-			else if (addr == pre_addr) d = pre_val;
-			else d = ((const uint8_t **)(e - 1))[o >> 9][o & 511];
-			gpio_put_masked(DATA_PIN_MASK, d << 16);
+			else if (!(e & 1)) d = ((const uint8_t *)e)[addr & (PAGE - 1)];
+			else {
+				if (w != cur_w) {
+					if (w == nxt_w) cur = nxt;
+					else if (w == pre_w) cur = pre;
+					else cur = flash_word(e, w);
+					cur_w = w;
+				}
+				d = cur >> ((addr & 3) * 8);
+			}
+			gpio_put_masked(DATA_PIN_MASK, (d & 0xFF) << 16);
 			SET_DATA_MODE_OUT;
 			while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
 			SET_DATA_MODE_IN;
+			uint32_t n = cur_w + 4;
+			if (n != nxt_w && n < RAM_AT && (slot[n >> 14] & 1)) {
+				nxt = flash_word(slot[n >> 14], n);
+				nxt_w = n;
+			}
 		} else if (!(pins & MEMW_PIN_MASK)) {
 			uint32_t v = (gpio_get_all() & DATA_PIN_MASK) >> 16;
 			if (addr >= RAM_AT) {
 				MAP_RAM[addr & MAP_RAM_MASK] = v;
-				if (addr >= 0xFFFD) { slot[addr - 0xFFFD] = map_page[v & mask]; pre_addr = ~0u; }
+				if (addr >= 0xFFFD) { slot[addr - 0xFFFD] = map_page[v & mask]; cur_w = nxt_w = pre_w = ~0u; }
 			}
 			while (!(gpio_get_all() & MEMW_PIN_MASK));
 		}
