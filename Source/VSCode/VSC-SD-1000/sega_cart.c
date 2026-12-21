@@ -143,6 +143,12 @@ static const unsigned char *map_tbl[MAPMAX / 512];
 static volatile uint32_t __not_in_flash("map") map_mask;   // 0 = flat 64K, else page mask
 static const unsigned char ** volatile __not_in_flash("map") map_slot[3];
 static bool map_flash;   // some pages are in the flash
+// DIAG (temporary): read over SWD
+volatile uint32_t __not_in_flash("map") dg_hit, dg_miss, dg_maxlat, dg_ti, dg_pre;
+volatile uint32_t __not_in_flash("map") dg_trace[64];
+#define SYST_CSR (*(volatile uint32_t *)0xE000E010)
+#define SYST_RVR (*(volatile uint32_t *)0xE000E014)
+#define SYST_CVR (*(volatile uint32_t *)0xE000E018)
 unsigned char nomefiles[32*25] = {0};
 char curPath[256] = "";
 char path[256];
@@ -165,15 +171,28 @@ void __not_in_flash_func(core1_main()) {
     uint32_t addr;
     char dataWrite = 0;
     uint32_t pins;
+    uint32_t pre_addr = ~0u, pre_val = 0;   // byte fetched ahead for a mapper ROM
 
-    multicore_lockout_victim_init();	
+    multicore_lockout_victim_init();
+    SYST_RVR = 0xFFFFFF; SYST_CSR = 5;	
     gpio_set_dir_in_masked(ALWAYS_IN_MASK);
     SET_DATA_MODE_IN;
    
     while (1)
   {
-    while (((pins = gpio_get_all()) & MREQ_PIN_MASK) ); // || !(pins & IOR_PIN_MASK)); removed for compatibility with SG-1000, which doesn't have IOR
+    // Wait for MREQ. A mapper ROM may have pages in the flash, too slow to read
+    // after MREQ falls on an opcode fetch: the address is on the bus before
+    // that, so fetch the byte as soon as the address has settled.
+    while (((pins = gpio_get_all()) & MREQ_PIN_MASK) ) {
+        uint32_t a = pins & BUS_PIN_MASK;
+        if (map_mask && a != pre_addr && a >= 0x400 && a < 0xC000
+            && (gpio_get_all() & (BUS_PIN_MASK | MREQ_PIN_MASK)) == (a | MREQ_PIN_MASK)) {
+            pre_val = map_slot[a >> 14][(a & 0x3FFF) >> 9][a & 511];
+            pre_addr = a; dg_pre++;
+        }
+    }
    
+    uint32_t t0 = SYST_CVR;
     pins = gpio_get_all();   // to keep for SG-1000 compatibility, we read the pins again after the wait for MREQ to go low
 	
     addr = pins & BUS_PIN_MASK;
@@ -182,9 +201,11 @@ void __not_in_flash_func(core1_main()) {
 		if (map_mask && addr >= 0x400 && addr < 0xC000) {
 			// a page may be in the flash and slow to read: fetch first, then drive
 			// the bus and hold it until the console ends the read
-			uint32_t d = map_slot[addr >> 14][(addr & 0x3FFF) >> 9][addr & 511];
+			uint32_t d = addr == pre_addr ? pre_val : map_slot[addr >> 14][(addr & 0x3FFF) >> 9][addr & 511];
 			gpio_put_masked(DATA_PIN_MASK, d << 16);
 			SET_DATA_MODE_OUT;
+			{ uint32_t lat = (t0 - SYST_CVR) & 0xFFFFFF; if (addr == pre_addr) dg_hit++; else { dg_miss++; if (lat > dg_maxlat) dg_maxlat = lat; }
+			  dg_trace[dg_ti++ & 63] = addr | (d << 16) | (addr == pre_addr ? 0 : 0x80000000) | ((pins & DOUTE_PIN_MASK) ? 0 : 0); }
 			while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
 			SET_DATA_MODE_IN;
 			continue;
@@ -201,7 +222,7 @@ void __not_in_flash_func(core1_main()) {
 	    	dataWrite = ((gpio_get_all() & DATA_PIN_MASK) >> 16);
         	if (addr >= 0xC000 || !map_mask) ROM[addr] = dataWrite;
 			if (addr >= 0xFFFD && map_mask)
-				map_slot[addr - 0xFFFD] = map_tbl + ((dataWrite & map_mask) << 5);
+				{ map_slot[addr - 0xFFFD] = map_tbl + ((dataWrite & map_mask) << 5); pre_addr = ~0u; }
         	// Sync: wait end of write from CPU Z80
 			while (!(gpio_get_all() & MEMW_PIN_MASK)); 
 		}
@@ -215,8 +236,17 @@ void __not_in_flash_func(core1_main()) {
 //                     MENU Reset
 ////////////////////////////////////////////////////////////////////////////////////    
 
+static bool reset_reloads_menu;
+
 void reset() {
   multicore_lockout_start_blocking();	
+  if (reset_reloads_menu) {
+    // the console ran before the cart was there and may have written anywhere:
+    // put the menu back while the bus is not served, then force the restart
+    memset(ROM, 0, sizeof(ROM));
+    memcpy(ROM, _actest, sizeof(_actest));
+    reset_reloads_menu = false;
+  }
 
  while (!(gpio_get_all() & MEMR_PIN_MASK));
   SET_DATA_MODE_OUT;
@@ -682,6 +712,9 @@ set_sys_clock_khz(250000, true);
   memcpy(ROM,_actest,sizeof(_actest));
 
   multicore_launch_core1(core1_main);
+  sleep_ms(2);
+  reset_reloads_menu = true;
+  reset();
    
   // Initial conditions 
   curPath[0]=0;
