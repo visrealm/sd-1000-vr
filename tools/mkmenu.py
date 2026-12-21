@@ -24,6 +24,13 @@ def main():
         shutil.copy(os.path.join(src, "menu.bas"), tmp)
         subprocess.check_call([os.path.join(tc, "cvbasic" + exe), "--sg1000", "menu.bas", "menu.asm",
                                lib.replace(os.sep, "/") + "/"], cwd=tmp)
+        asm = os.path.join(tmp, "menu.asm")
+        with open(asm) as f:
+            text = f.read()
+        # the SG-1000 has no BIOS font: MODE 0 needs CVBasic's own
+        text = text.replace("INCLUDE_FONT_DATA: equ 0", "INCLUDE_FONT_DATA: equ 1", 1)
+        with open(asm, "w") as f:
+            f.write(text)
         subprocess.check_call([os.path.join(tc, "gasm80" + exe), "menu.asm", "-o", "menu.rom"], cwd=tmp)
         rom = open(os.path.join(tmp, "menu.rom"), "rb").read()
     while len(rom) > 1 and rom[-1] == 0xFF and rom[-2] == 0xFF:
