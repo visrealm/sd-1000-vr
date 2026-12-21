@@ -155,7 +155,7 @@
 	' a key that SD1000.CFG gives a ROM: start it (held down at power on
 	' works too)
 	IF hot = 0 THEN GOSUB check_hot
-	IF hot THEN cmd = CMD_KEY + hot - 1 : GOSUB do_cmd : hot = 0
+	IF hot THEN GOSUB vdp_relock : cmd = CMD_KEY + hot - 1 : GOSUB do_cmd : hot = 0
 	' SD1000.CFG can also ask for less than the VDP can do
 	c = opts
 	IF c AND 2 THEN rows48 = 0
@@ -179,8 +179,9 @@ main_loop:
 	ELSEIF key = 4 THEN	' right
 		cmd = CMD_NEXT : GOSUB do_cmd : sel = 0 : GOSUB draw_page
 	ELSEIF key = 8 THEN	' a key with a ROM of its own
+		GOSUB vdp_relock
 		cmd = CMD_KEY + hot - 1 : GOSUB do_cmd : hot = 0
-		GOSUB draw_page
+		GOSUB menu_back
 	ELSEIF key = 7 THEN	' the PC changed the files: show the new list
 		IF sel >= PEEK(#INFO_N) THEN sel = 0
 		GOSUB draw_page
@@ -202,7 +203,9 @@ run_entry:	PROCEDURE
 		row = rows - 1 : attr = ATTR_BAR : inv = 128 : GOSUB line_out
 	END IF
 	POKE #SELECT, sel + 1
+	IF (PEEK(#ent) AND 1) = 0 THEN GOSUB vdp_relock
 	cmd = CMD_RUN : GOSUB do_cmd
+	IF (PEEK(#ent) AND 1) = 0 THEN GOSUB menu_back
 	IF PEEK(#INFO_STAT) THEN
 		c = 32 : GOSUB line_fill
 		col = 1 : #src = #INFO_MSG : n = 32 : GOSUB line_mem
@@ -278,7 +281,27 @@ wait_key:	PROCEDURE
 	' Text screen. A row is put together in lin() (characters) and, with 80
 	' columns, att() (a colour per character), then copied to the VDP in one go.
 	' ------------------------------------------------------------------
+	' A game must find the PICO9918 locked, as at power on: locked is what
+	' runs its V9938 base, and the console does not reset the VDP. Back in
+	' the menu (the game did not start), menu_back unlocks it and redraws.
+vdp_relock:	PROCEDURE
+	IF pico_ver THEN
+		VDP(50) = $C0		' reset all registers and the palette, which locks it
+		FOR #t = 0 TO 4000 : NEXT #t
+	END IF
+	END
+
+menu_back:	PROCEDURE
+	IF pico_ver THEN
+		GOSUB text_init
+		GOSUB draw_frame
+		GOSUB draw_page
+		VDP(1) = $F0
+	END IF
+	END
+
 text_init:	PROCEDURE
+	IF pico_ver THEN VDP(57) = $1C : VDP(57) = $1C	' unlocked for 80 columns
 	MODE 0			' loads the font into the pattern table
 	SCREEN DISABLE
 	' characters 128-255: the same glyphs reversed (the highlight when there
