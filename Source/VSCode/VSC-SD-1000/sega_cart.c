@@ -71,7 +71,12 @@ extern char __svc_start__[], __svc_end__[];
 extern char __svc_code_start__[], __svc_code_end__[], __svc_code_source__[];
 
 #define FLAT_SIZE   0x10000         // the console's address space
-#define RAM_AT      0xC000          // console RAM while a mapper ROM runs
+#define RAM_AT      0xC000          // RAM, which the cart supplies (the console's is not usable with it in)
+// While a mapper ROM fills ROM[]: the console's 2k of RAM, repeated up to $FFFF,
+// kept in the top half of the USB controller's RAM, which TinyUSB never reaches
+// (its endpoint buffers take well under 1k from $180).
+#define MAP_RAM     ((uint8_t *)(USBCTRL_DPRAM_BASE + 0x800))
+#define MAP_RAM_MASK 0x7FF
 #define PAGE        0x4000
 #define MAX_PAGES   64              // 1M
 #define ROM_MAX     (MAX_PAGES * PAGE)
@@ -232,22 +237,22 @@ static void __not_in_flash_func(serve_flat)(void) {
 // Sega mapper, every page in RAM: slot = address of the 16k page it shows,
 // minus the slot's own base, so that a read is slot[addr >> 14][addr].
 static void __not_in_flash_func(serve_mapper)(void) {
-	const uint8_t *slot[4];
+	const uint8_t *slot[3];
 	uint32_t pins, addr, mask = map_mask;
 	for (int i = 0; i < 3; i++) slot[i] = (const uint8_t *)map_page[i] - i * PAGE;
-	slot[3] = ROM;                  // $C000-$FFFF: RAM, at ROM[$C000]
 	while (1) {
 		while ((pins = gpio_get_all()) & MREQ_PIN_MASK);
 		addr = pins & BUS_PIN_MASK;
 		if (!(pins & MEMR_PIN_MASK)) {
-			gpio_put_masked(DATA_PIN_MASK, slot[addr >> 14][addr] << 16);
+			uint32_t d = addr < RAM_AT ? slot[addr >> 14][addr] : MAP_RAM[addr & MAP_RAM_MASK];
+			gpio_put_masked(DATA_PIN_MASK, d << 16);
 			SET_DATA_MODE_OUT;
 			while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
 			SET_DATA_MODE_IN;
 		} else if (!(pins & MEMW_PIN_MASK)) {
 			uint32_t v = (gpio_get_all() & DATA_PIN_MASK) >> 16;
 			if (addr >= RAM_AT) {
-				ROM[addr] = v;
+				MAP_RAM[addr & MAP_RAM_MASK] = v;
 				if (addr >= 0xFFFD) {
 					uint32_t n = addr - 0xFFFD;
 					slot[n] = (const uint8_t *)map_page[v & mask] - n * PAGE;
@@ -261,7 +266,7 @@ static void __not_in_flash_func(serve_mapper)(void) {
 // Sega mapper with pages in the flash: slow to read, so the byte is fetched as
 // soon as the address has settled, before MREQ falls.
 static void __not_in_flash_func(serve_mapper_flash)(void) {
-	uintptr_t slot[3];
+	uintptr_t slot[4];
 	uint32_t pins, addr, mask = map_mask, pre_addr = ~0u, pre_val = 0;
 	for (int i = 0; i < 3; i++) slot[i] = map_page[i];
 	while (1) {
@@ -276,15 +281,12 @@ static void __not_in_flash_func(serve_mapper_flash)(void) {
 		}
 		addr = pins & BUS_PIN_MASK;
 		if (!(pins & MEMR_PIN_MASK)) {
-			uint32_t d;
-			if (addr >= RAM_AT) d = ROM[addr];
-			else {
-				uintptr_t e = slot[addr >> 14];
-				uint32_t o = addr & (PAGE - 1);
-				if (!(e & 1)) d = ((const uint8_t *)e)[o];
-				else if (addr == pre_addr) d = pre_val;
-				else d = ((const uint8_t **)(e - 1))[o >> 9][o & 511];
-			}
+			uintptr_t e = slot[(addr >> 14) & 3];
+			uint32_t o = addr & (PAGE - 1), d;
+			if (addr >= RAM_AT) d = MAP_RAM[addr & MAP_RAM_MASK];
+			else if (!(e & 1)) d = ((const uint8_t *)e)[o];
+			else if (addr == pre_addr) d = pre_val;
+			else d = ((const uint8_t **)(e - 1))[o >> 9][o & 511];
 			gpio_put_masked(DATA_PIN_MASK, d << 16);
 			SET_DATA_MODE_OUT;
 			while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
@@ -292,7 +294,7 @@ static void __not_in_flash_func(serve_mapper_flash)(void) {
 		} else if (!(pins & MEMW_PIN_MASK)) {
 			uint32_t v = (gpio_get_all() & DATA_PIN_MASK) >> 16;
 			if (addr >= RAM_AT) {
-				ROM[addr] = v;
+				MAP_RAM[addr & MAP_RAM_MASK] = v;
 				if (addr >= 0xFFFD) { slot[addr - 0xFFFD] = map_page[v & mask]; pre_addr = ~0u; }
 			}
 			while (!(gpio_get_all() & MEMW_PIN_MASK));
@@ -582,23 +584,18 @@ void cart_fs_changed(void) {
 //                     Starting ROMs
 ////////////////////////////////////////////////////////////////////////////////////
 
-// ROM[] holds the first min(size, n_ram pages) of a mapper ROM in file order:
-// make room for the console's RAM under page 3 and set the pages up. Pages
-// from n_ram up are described by flash_tbl (see cart_launch).
+// ROM[] holds the first min(size, n_ram pages) of a mapper ROM in file order,
+// as on PiCOLECO-VR: set the pages up. Pages from n_ram up are described by
+// flash_tbl (see cart_launch).
 static void mapper_setup(uint32_t size, uint32_t n_ram, uintptr_t *flash_tbl) {
 	uint32_t pages = 4, have = (size + PAGE - 1) / PAGE;
 	while (pages < have) pages <<= 1;
-	if (have > RAM_AT / PAGE) {
-		uint32_t top = (n_ram < have ? n_ram : have) * PAGE;
-		memmove(ROM + FLAT_SIZE, ROM + RAM_AT, top - RAM_AT);
-	}
-	memset(ROM + RAM_AT, 0, FLAT_SIZE - RAM_AT);
 	for (uint32_t i = 0; i < MAX_PAGES; i++) {
 		uint32_t p = i < have ? i : i % have;
-		if (p < 3) map_page[i] = (uintptr_t)(ROM + p * PAGE);
-		else if (p < n_ram) map_page[i] = (uintptr_t)(ROM + FLAT_SIZE + (p - 3) * PAGE);
+		if (p < n_ram) map_page[i] = (uintptr_t)(ROM + p * PAGE);
 		else map_page[i] = (uintptr_t)(flash_tbl + (p - n_ram) * 32) | 1;
 	}
+	memset(MAP_RAM, 0, MAP_RAM_MASK + 1);
 	map_flash = n_ram < have;
 	map_mask = pages - 1;
 	rom_mapper = 1;
@@ -607,7 +604,7 @@ static void mapper_setup(uint32_t size, uint32_t n_ram, uintptr_t *flash_tbl) {
 // how many pages of a mapper ROM of this size are kept in RAM
 static uint32_t ram_pages(uint32_t size) {
 	uint32_t have = (size + PAGE - 1) / PAGE;
-	return have <= 15 ? have : 14;      // 15 fill ROM[]; with pages in flash, their tables need room
+	return have <= 16 ? have : 15;      // 16 fill ROM[]; with pages in flash, their tables need room
 }
 
 int cart_usb_begin(void) {
@@ -624,9 +621,9 @@ int cart_usb_begin(void) {
 // 0 = ok, 1 = started but the console was not seen restarting
 int cart_usb_start(int size, int mapper) {
 	(void)mapper;
-	if (size > 15 * PAGE) return -3;
+	if (size > ROM_SIZE) return -3;
 	romsize = size;
-	if (size > FLAT_SIZE) mapper_setup(size, 15, 0);
+	if (size > FLAT_SIZE) mapper_setup(size, 16, 0);
 	else { map_mask = 0; rom_mapper = 0; }
 	cart_state = CART_GAME;
 	return cart_unpark() ? 0 : 1;
@@ -636,9 +633,7 @@ int cart_usb_start(int size, int mapper) {
 int cart_restart(void) {
 	if (cart_state == CART_GAME) {
 		cart_park();
-		if (rom_mapper) {
-			memset(ROM + RAM_AT, 0, FLAT_SIZE - RAM_AT);
-		}
+		if (rom_mapper) memset(MAP_RAM, 0, MAP_RAM_MASK + 1);
 		return cart_unpark() ? 0 : 1;
 	}
 	return cart_goto_menu();
@@ -684,7 +679,7 @@ int cart_launch(const char *name) {
 		uint32_t mask = map_mask;
 		map_mask = 0;               // (core 1 is parked and does not look, but tbl is not there yet)
 		for (uint32_t off = n_ram * PAGE; off < have * PAGE; off += 512) {
-			const uint8_t *at = ROM + RAM_AT;                   // past the end of the file
+			const uint8_t *at = ROM;                            // past the end of the file
 			unsigned char b;
 			if (off < size) {
 				if (f_lseek(&fil, off) != FR_OK || f_read(&fil, &b, 1, &br) != FR_OK || br != 1) goto closefile;
