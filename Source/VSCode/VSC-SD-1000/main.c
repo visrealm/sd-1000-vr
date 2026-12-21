@@ -107,6 +107,14 @@ int main(void)
 
        while (1) {
           tud_task(); // tinyusb device task
+          // powered before the console (USB or a debug probe): start the cart
+          // when the console comes up, unless a PC has the drive
+          {
+            static uint32_t high_since;
+            uint32_t now = to_ms_since_boot(get_absolute_time());
+            if (!gpio_get(CEROM2_PIN) || tud_mounted()) high_since = now;
+            else if (now - high_since > 100) sega_cart_main();
+          }
          
           cdc_task();
        }
