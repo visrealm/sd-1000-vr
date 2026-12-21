@@ -184,7 +184,7 @@ void __not_in_flash_func(core1_main()) {
     else if (!(pins & MEMW_PIN_MASK)) {        
 		if ((1)) { //little delay to fix Golgo 13 & Ninja Princess
 	    	dataWrite = ((gpio_get_all() & DATA_PIN_MASK) >> 16);
-        	ROM[addr] = dataWrite;
+        	if (addr >= 0xC000 || !map_mask) ROM[addr] = dataWrite;
 			if (addr >= 0xFFFD && map_mask)
 				map_slot[addr - 0xFFFD] = map_page[dataWrite & map_mask];
         	// Sync: wait end of write from CPU Z80
@@ -450,7 +450,16 @@ int load_file(char *filename) {
 	}
 	size += br;
 	if (f_size(&fil) > 64 * 1024) {
-		// mapper ROM: first three pages to their home, the rest follows here
+		// mapper ROM: first three pages to their home, the rest follows here.
+		// The mapper goes on first, so the console cannot write over the pages
+		// while the rest of the file is read.
+		uint32_t romLen = f_size(&fil);
+		uint32_t pages = 4;
+		while (pages * 16384 < (uint32_t)romLen && pages < MAPLENGTH / 16384) pages <<= 1;
+		for (int i = 0; i < MAPLENGTH / 16384; i++)
+			map_page[i] = i < 3 ? ROM + i * 16384 : files + (i - 3) * 16384;
+		for (int i = 0; i < 3; i++) map_slot[i] = map_page[i];
+		map_mask = pages - 1;
 		memcpy(ROM, dst, 0xC000);
 		memmove(dst, dst + 0xC000, 0x4000);
 		if (f_read(&fil, dst + 0x4000, IMGLENGTH - 0x4000, &br) != FR_OK)
@@ -584,13 +593,7 @@ void LoadGame(){
 	
   		reset(); 
 		if (romLen > 65536) {
-			uint32_t pages = 4;
-			while (pages * 16384 < (uint32_t)romLen && pages < MAPLENGTH / 16384) pages <<= 1;
-			for (int i = 0; i < MAPLENGTH / 16384; i++)
-				map_page[i] = i < 3 ? ROM + i * 16384 : files + (i - 3) * 16384;
-			for (int i = 0; i < 3; i++) map_slot[i] = map_page[i];
 			memset(ROM + 0xC000, 0, 0x4000);
-			map_mask = pages - 1;
 		} else
 			memcpy(ROM,files,sizeof(ROM));
 		 in_menu = false; // <--- IL GIOCO PARTE, IL PICO ATTIVA IL FILTRO RIGIDO SU CEROM2!
