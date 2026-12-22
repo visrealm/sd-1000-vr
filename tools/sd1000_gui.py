@@ -130,7 +130,7 @@ class App:
 
         # menu settings: each box is one line of SD1000.CFG on the cart
         self.OPTS = (("columns", "40", 1, "40 columns"), ("rows", "24", 2, "24 rows"), ("title", "off", 4, "No title screen"),
-                     ("extensions", "off", 16, "Hide extensions"), ("big_roms", "on", 32, "ROMs over 256K"))
+                     ("extensions", "off", 16, "Hide extensions"), ("big_roms", "on", 32, "ROMs over 192K"))
         self.optvar = {}
         self.opts_seen = None
         mset = ttk.LabelFrame(root, text="Menu settings (SD1000.CFG)", padding=8)
@@ -351,8 +351,8 @@ class App:
             self.dev_stamp = self.dev_seen = (os.path.getmtime(f), os.path.getsize(f))
         except OSError as e:
             return self.say("run: %s" % e)
-        if not 2 <= len(data) <= 262144:
-            return self.say("run: a ROM must be at most 256K")
+        if not 2 <= len(data) <= 196608:
+            return self.say("run: a ROM must be at most 192K")
         cmd = "run %d %d" % (len(data), MAPPERS[self.mapper.get()])
         t = time.monotonic()
         self.submit("run", lambda: cart_do(self.port, cmd, data, progress=self.set_progress)[1],

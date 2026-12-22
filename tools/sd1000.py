@@ -132,8 +132,8 @@ def main():
 
     if a.cmd == "run":
         data = open(a.file, "rb").read()
-        if not 2 <= len(data) <= 262144:
-            sys.exit("ROM must be at most 256k")
+        if not 2 <= len(data) <= 196608:
+            sys.exit("ROM must be at most 192k")
         t = time.monotonic()
         lines, ok = cart.command("run %d %d" % (len(data), MAPPERS[a.mapper]), data, progress=progress)
         check_crc(lines, data)
