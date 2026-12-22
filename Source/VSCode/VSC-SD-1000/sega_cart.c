@@ -787,7 +787,7 @@ static void menu_config(void) {
 			else if (!strcmp(k, "extensions") && cfg_is(v, "off")) menu_opts |= OPT_NOEXT;
 			else if (!strcmp(k, "big_roms") && cfg_is(v, "off")) menu_opts |= OPT_NOBIG;
 			else if (!strncmp(k, "key", 3) && k[3] && !k[4] && *v) {
-				int n = k[3] >= '0' && k[3] <= '9' ? k[3] - '0' : k[3] == '*' ? 10 : k[3] == '#' ? 11 : -1;
+				int n = k[3] >= '0' && k[3] <= '9' ? k[3] - '0' : -1;     // the keyboard's number keys
 				if (*v == '/') v++;
 				if (n >= 0 && strlen(v) < sizeof(key_path[0])) { strcpy(key_path[n], v); key_mask |= 1 << n; }
 			}
@@ -829,12 +829,16 @@ static void render_detail(int numfile) {
 			}
 			f_close(&probe_fil);
 			strcpy(txt, "Size:   "); text_num(txt, e->size); text_add(txt, " bytes     Type: ");
-			text_add(txt, e->size > ROM_SIZE ? (big_ok(e->size) ? "Sega mapper, partly from flash" : "too big for this cart (192K max)") :
+			text_add(txt, e->size > ROM_SIZE ? (big_ok(e->size) ? "Mapper, partly from flash" : "too big (192K max)") :
 			              e->size <= 48 * 1024 ? "ROM" : "Sega mapper");
 			if (ok) {
 				char *p = txt + strlen(txt);
 				crc = ~crc;
-				strcpy(p, "     CRC32: "); p += 12;
+				int gap = 76 - 15 - (int)strlen(txt);  // the panel is 76 wide: closer up for a long line
+				if (gap > 5) gap = 5;
+				if (gap < 1) gap = 1;
+				memset(p, ' ', gap); p += gap;
+				strcpy(p, "CRC32: "); p += 7;
 				for (int i = 28; i >= 0; i -= 4) *p++ = hex[(crc >> i) & 15];
 				*p = 0;
 			}

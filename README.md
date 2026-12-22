@@ -62,7 +62,7 @@ ROMs all the same.
 
 ## Using the cart
 
-Connect the cart to the PC and copy ROMs onto the `SD-1000` drive, in folders if you like. Files
+Connect the cart to the PC and copy ROMs onto the `SD-1000-VR` drive, in folders if you like. Files
 ending in `.sg`, `.sc`, `.rom`, `.bin` or `.sms` are listed. A folder shows up to 99 entries.
 
 In the menu:
@@ -95,9 +95,10 @@ the next time the menu starts.
     title=off           no title screen
     extensions=off      list names without .sg, .sc, .rom, .bin
     big_roms=off        do not run Sega mapper ROMs over 192K (see below)
-    key1=Games/x.sg     key 1 starts that ROM; key0 to key9, key* and key# are available
+    key1=Games/x.sg     the 1 key starts that ROM; key0 to key9 are available
 
-A key with a ROM works from the title screen and from the menu. Held down at power on, it starts the
+These are the number keys of the SC-3000's keyboard (or an SG-1000's SK-1100). A key with a ROM
+works from the title screen and from the menu. Held down at power on, it starts the
 ROM as soon as the cart is up. Lines that are not settings are ignored, so `#` can start a comment.
 
 ### ROMs over 192K

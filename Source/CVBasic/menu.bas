@@ -27,7 +27,7 @@
 	CONST #INFO_MSG  = $A060	' message, 31 characters
 	CONST #INFO_SEL  = $A07F	' entry to start on
 	CONST #INFO_OPTS = $AAA0	' from SD1000.CFG: 1 = no 80 columns, 2 = no 48 rows, 4 = no title
-	CONST #INFO_KEYS = $AAA4	' 12 bytes: keypad key 0-9, *, # has a ROM to start
+	CONST #INFO_KEYS = $AAA4	' 12 bytes: number key 0-9 has a ROM to start (10, 11 unused)
 	CONST #INFO_SUM  = $AA80	' "12 items, 14.9M free", 32 characters
 	CONST #ENTRIES   = $A080	' up to 40 entries of ENT_LEN bytes
 	CONST ENT_LEN    = 64		' flags, size text (6), type text (8), ..., name at +16 (48)
@@ -135,7 +135,7 @@
 
 		SCREEN ENABLE
 		GOSUB jingle
-		' a moment to read it; any button skips, a keypad key with a ROM starts it
+		' a moment to read it; any button skips, a number key with a ROM starts it
 		FOR #t = 0 TO 150
 			WAIT
 			IF cont1.button OR cont1.button2 THEN EXIT FOR
@@ -229,7 +229,7 @@ do_cmd:	PROCEDURE
 	' Controller: returns key = 1 up, 2 down, 3 left, 4 right, 5 button 1,
 	' 6 button 2, 7 the list changed by itself. Up and down repeat while held.
 	' ------------------------------------------------------------------
-	' hot = 1 + the keypad key held down (0-9, 10 = *, 11 = #) if
+	' hot = 1 + the number key held down (0-9) if
 	' SD1000.CFG gives that key a ROM, otherwise 0
 check_hot:	PROCEDURE
 	hot = 0

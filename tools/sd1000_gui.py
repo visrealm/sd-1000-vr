@@ -53,7 +53,7 @@ def find_drive():
     for i in range(26):
         root = "%c:\\" % (65 + i)
         if mask >> i & 1 and k.GetDriveTypeW(root) == 2:        # removable
-            if k.GetVolumeInformationW(root, label, 64, None, None, None, None, 0) and label.value == "SD-1000":
+            if k.GetVolumeInformationW(root, label, 64, None, None, None, None, 0) and label.value.upper() in ("SD-1000-VR", "SD-1000"):   # (older firmware: SD-1000)
                 return root
     return None
 
@@ -118,7 +118,7 @@ class App:
         for i, (key, title) in enumerate((("console", "Console"), ("video", "Video"),
                                           ("cart", "Cart"), ("storage", "Storage"))):
             ttk.Label(hw, text=title + ":", foreground="#666").grid(row=i // 2, column=(i % 2) * 2, sticky="w", padx=(0, 6))
-            self.hw[key] = ttk.Label(hw, text="-", width=34)
+            self.hw[key] = ttk.Label(hw, text="-", width=40)
             self.hw[key].grid(row=i // 2, column=(i % 2) * 2 + 1, sticky="w", padx=(0, 12))
 
         con = ttk.LabelFrame(root, text="Console", padding=8)
