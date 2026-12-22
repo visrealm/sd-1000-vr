@@ -12,20 +12,22 @@
 //
 //  Memory
 //  ------
-//  ROM[]  is the whole 256k of main RAM.
+//  ROM[]  is the bottom 192k of main RAM (the top 64k is our code: see memmap_sd1000.ld).
 //         Flat (the menu, ROMs up to 64k): ROM[0..0xFFFF] is the console's
 //         address space, ROM and RAM alike, as in the original firmware.
 //         Sega mapper (ROMs over 64k): pages 0-2 at ROM[0], the console's RAM at
 //         ROM[0xC000], pages 3.. from ROM[0x10000] up. What does not fit (ROMs
-//         over 240k) is read from where it lies in the flash, 16k page by page,
+//         over 192k: 11 pages in RAM) is read from where it lies in the flash, 16k page by page,
 //         through tables of flash addresses kept at the very top of ROM[]
 //         (the method of mvancopp1's PiCOLECO fork).
 //  SVC    variables ("service zone") overlay the top 104k of ROM[]: the flash
 //         FS map, the directory listing. svc_enter() brings the zone to life,
 //         svc_leave() must be called before a ROM is loaded over it.
-//  Everything else (USB, stacks, the serving loop) lives in the 8k of scratch RAM.
+//  The serving loops, .bss and the stacks live in the 8k of scratch RAM.
 */
 
+#include "hardware/structs/interp.h"
+#include "hardware/structs/busctrl.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -268,64 +270,31 @@ static void __not_in_flash_func(serve_mapper)(void) {
 	}
 }
 
-// Sega mapper with pages in the flash: slow to read, so the byte is fetched as
-// soon as the address has settled, before MREQ falls.
-// a word of a flash page: one uncached read fetches 4 bytes anyway
-static inline uint32_t flash_word(uintptr_t e, uint32_t w) {
-	uint32_t o = w & (PAGE - 1);
-	return ((const uint32_t *)((const uint8_t **)(e - 1))[o >> 9])[(o & 511) >> 2];
-}
+// Sega mapper with pages in the flash: serve_flash.S, which has the details.
+// What it shares with us: the slots, and what a write to $FFFD-$FFFF needs.
+struct { uintptr_t slot[4]; uint32_t mask; const uintptr_t *pages; } sf_ctx;
+extern void serve_flash_asm(void) __attribute__((noreturn));
 
-// Pages in flash are kept a word at a time: the word being run, the next one
-// (fetched as soon as the word before it is in use), and the word at whatever
-// address the Z80 puts out before it asks (a jump's target).
 static void __not_in_flash_func(serve_mapper_flash)(void) {
-	uintptr_t slot[4];
-	uint32_t pins, addr, mask = map_mask;
-	uint32_t cur_w = ~0u, cur = 0, nxt_w = ~0u, nxt = 0, pre_w = ~0u, pre = 0;
-	for (int i = 0; i < 3; i++) slot[i] = map_page[i];
-	while (1) {
-		while ((pins = gpio_get_all()) & MREQ_PIN_MASK) {
-			uint32_t w = pins & BUS_PIN_MASK & ~3u;
-			if (w != cur_w && w != nxt_w && w != pre_w && w < RAM_AT && (slot[w >> 14] & 1)
-			    && (gpio_get_all() & ((BUS_PIN_MASK & ~3u) | MREQ_PIN_MASK)) == (w | MREQ_PIN_MASK)) {
-				pre = flash_word(slot[w >> 14], w);
-				pre_w = w;
-			}
-		}
-		addr = pins & BUS_PIN_MASK;
-		if (!(pins & MEMR_PIN_MASK)) {
-			uintptr_t e = slot[(addr >> 14) & 3];
-			uint32_t d, w = addr & ~3u;
-			if (addr >= RAM_AT) d = MAP_RAM[addr & MAP_RAM_MASK];
-			else if (!(e & 1)) d = ((const uint8_t *)e)[addr & (PAGE - 1)];
-			else {
-				if (w != cur_w) {
-					if (w == nxt_w) cur = nxt;
-					else if (w == pre_w) cur = pre;
-					else cur = flash_word(e, w);
-					cur_w = w;
-				}
-				d = cur >> ((addr & 3) * 8);
-			}
-			gpio_put_masked(DATA_PIN_MASK, (d & 0xFF) << 16);
-			SET_DATA_MODE_OUT;
-			while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
-			SET_DATA_MODE_IN;
-			uint32_t n = cur_w + 4;
-			if (n != nxt_w && n < RAM_AT && (slot[n >> 14] & 1)) {
-				nxt = flash_word(slot[n >> 14], n);
-				nxt_w = n;
-			}
-		} else if (!(pins & MEMW_PIN_MASK)) {
-			uint32_t v = (gpio_get_all() & DATA_PIN_MASK) >> 16;
-			if (addr >= RAM_AT) {
-				MAP_RAM[addr & MAP_RAM_MASK] = v;
-				if (addr >= 0xFFFD) { slot[addr - 0xFFFD] = map_page[v & mask]; cur_w = nxt_w = pre_w = ~0u; }
-			}
-			while (!(gpio_get_all() & MEMW_PIN_MASK));
-		}
-	}
+	for (int i = 0; i < 3; i++) sf_ctx.slot[i] = map_page[i];
+	sf_ctx.slot[3] = (uintptr_t)MAP_RAM | 2;
+	sf_ctx.mask = map_mask;
+	sf_ctx.pages = map_page;
+	// core 1's own interpolators: lane 1 reads lane 0's accumulator
+	interp0_hw->ctrl[0] = (12 << SIO_INTERP0_CTRL_LANE0_SHIFT_LSB) | (2 << SIO_INTERP0_CTRL_LANE0_MASK_LSB_LSB)
+	                    | (3 << SIO_INTERP0_CTRL_LANE0_MASK_MSB_LSB);
+	interp0_hw->ctrl[1] = (0 << SIO_INTERP0_CTRL_LANE1_MASK_LSB_LSB) | (13 << SIO_INTERP0_CTRL_LANE1_MASK_MSB_LSB)
+	                    | SIO_INTERP0_CTRL_LANE1_CROSS_INPUT_BITS;
+	interp0_hw->base[0] = (uintptr_t)sf_ctx.slot;
+	interp0_hw->base[1] = 0;
+	interp1_hw->ctrl[0] = (7 << SIO_INTERP1_CTRL_LANE0_SHIFT_LSB) | (2 << SIO_INTERP1_CTRL_LANE0_MASK_LSB_LSB)
+	                    | (6 << SIO_INTERP1_CTRL_LANE0_MASK_MSB_LSB);
+	interp1_hw->ctrl[1] = (2 << SIO_INTERP1_CTRL_LANE1_MASK_LSB_LSB) | (8 << SIO_INTERP1_CTRL_LANE1_MASK_MSB_LSB)
+	                    | SIO_INTERP1_CTRL_LANE1_CROSS_INPUT_BITS;
+	interp1_hw->base[0] = 0xFFFFFFFFu;
+	interp1_hw->base[1] = 0;
+	busctrl_hw->priority = BUSCTRL_BUS_PRIORITY_PROC1_BITS;   // core 1 first at the flash
+	serve_flash_asm();
 }
 
 // core 1's entry: park the console, and on c1_cmd = 2 restart it into ROM[].
@@ -471,7 +440,7 @@ static int is_valid_file(char *filename) {
 		|| strcasecmp(ext, "SG") == 0 || strcasecmp(ext, "SC") == 0;
 }
 
-static char errorBuf[40];
+SVC_BSS static char errorBuf[40];
 
 static int read_directory(char *dirpath) {
 	int ret = 0;
@@ -567,7 +536,7 @@ static int page_len = 20;       // entries per page: the menu says how many it s
 #define OPT_ROW24 2
 #define OPT_NOTITLE 4
 #define OPT_NOEXT 16
-#define OPT_BIG 32        // ROMs over 256k, served from flash
+#define OPT_BIG 32        // ROMs over 192k, partly served from flash
 static uint8_t menu_opts;
 static uint8_t vdp_kind, vdp_ver;     // as the menu reports them: 1 TMS9928A, 2 F18A, 3 PICO9918; its firmware version
 static int lastpos;
@@ -585,7 +554,7 @@ static void utoa_dec(char *dst, unsigned v) {    // sprintf("%d") without draggi
 	*dst = 0;
 }
 
-// A ROM over 256k that can be run from flash: big_roms=on
+// A ROM over 192k that can be run partly from flash: big_roms=on
 static bool big_ok(uint32_t size) {
 	return (menu_opts & OPT_BIG) && size <= ROM_MAX;
 }
@@ -741,7 +710,7 @@ static void detail_row(int row, const char *s) {
 //   rows=24           80x24 on a PICO9918 that could do 80x48
 //   title=off         no title screen
 //   extensions=off    list names without .sg / .sc / .rom / .bin
-//   big_roms=on       ROMs over 256k too (served from flash)
+//   big_roms=on       ROMs over 192k too (partly served from flash)
 //   key1=Games/x.sg   key 1 (also 0-9, * and #) starts that ROM, from the title or the menu
 // Anything else is ignored (so # starts a comment).
 static bool cfg_stale = true;
@@ -818,7 +787,7 @@ static void render_detail(int numfile) {
 			}
 			f_close(&probe_fil);
 			strcpy(txt, "Size:   "); text_num(txt, e->size); text_add(txt, " bytes     Type: ");
-			text_add(txt, e->size > ROM_SIZE ? (big_ok(e->size) ? "Sega mapper, partly from flash" : "too big for this cart (256K max)") :
+			text_add(txt, e->size > ROM_SIZE ? (big_ok(e->size) ? "Sega mapper, partly from flash" : "too big for this cart (192K max)") :
 			              e->size <= 48 * 1024 ? "ROM" : "Sega mapper");
 			if (ok) {
 				char *p = txt + strlen(txt);
@@ -941,7 +910,7 @@ static int load_game(void) {
 		return 0;
 	}
 	if (entry->size > ROM_SIZE && !big_ok(entry->size)) {
-		menu_msg = (menu_opts & OPT_BIG) ? "TOO BIG (1M MAX)" : "TOO BIG (256K MAX)";
+		menu_msg = (menu_opts & OPT_BIG) ? "TOO BIG (1M MAX)" : "TOO BIG (192K MAX)";
 		return 0;
 	}
 	// open by the 8.3 name: it always fits
@@ -1081,7 +1050,7 @@ static void mapper_setup(uint32_t size, uint32_t n_ram, uintptr_t *flash_tbl) {
 // how many pages of a mapper ROM of this size are kept in RAM
 static uint32_t ram_pages(uint32_t size) {
 	uint32_t have = (size + PAGE - 1) / PAGE;
-	return have <= 16 ? have : 15;      // 16 fill ROM[]; with pages in flash, their tables need room
+	return have <= ROM_SIZE / PAGE ? have : ROM_SIZE / PAGE - 1;   // all fill ROM[]; with pages in flash, their tables need room
 }
 
 int cart_usb_begin(void) {
@@ -1100,7 +1069,7 @@ int cart_usb_start(int size, int mapper) {
 	(void)mapper;
 	if (size > ROM_SIZE) return -3;
 	romsize = size;
-	if (size > FLAT_SIZE) mapper_setup(size, 16, 0);
+	if (size > FLAT_SIZE) mapper_setup(size, ROM_SIZE / PAGE, 0);
 	else { map_mask = 0; rom_mapper = 0; }
 	cart_state = CART_GAME;
 	return cart_unpark() ? 0 : 1;
@@ -1228,8 +1197,29 @@ fail:
 ////////////////////////////////////////////////////////////////////////////////////
 
 void cart_fake_console(bool on) { gpio_set_pulls(CEROM2_PIN, on, !on); }
+// (diagnostics) how long one uncached flash read takes with the clocks big ROMs run at:
+// tenths of a nanosecond per read, timed over n reads scattered over 1M
+static uint32_t __no_inline_not_in_flash_func(flash_read_time)(uint32_t n, uint32_t *ref) {
+	const volatile uint32_t *f = (const volatile uint32_t *)XIP_NOCACHE_NOALLOC_BASE;
+	uint32_t x = 0, o = 0;
+	uint32_t ints = save_and_disable_interrupts();
+	uint32_t t0 = timer_hw->timerawl;
+	for (uint32_t i = 0; i < n; i++) { x += f[o]; o = (o + 4099) & 0x3FFFF; }
+	uint32_t t1 = timer_hw->timerawl;
+	restore_interrupts(ints);
+	*ref = x;
+	return (uint32_t)((uint64_t)(t1 - t0) * 10000 / n);
+}
 int cart_flashtest(uint32_t khz, uint32_t div, uint32_t dly, uint32_t passes, uint32_t *ref_out) {
-	(void)khz; (void)div; (void)dly; (void)passes; *ref_out = 0; return -1;
+	(void)khz; (void)div; (void)dly;
+	if (cart_state == CART_NOCONSOLE || cart_state == CART_ERROR) return -1;
+	cart_park();
+	bool was = flash_is_fast;
+	flash_fast(true);
+	uint32_t t = flash_read_time(passes ? passes : 20000, ref_out);
+	flash_fast(was);
+	cart_goto_menu();
+	return t;
 }
 void cart_parktest(uint32_t n1, uint32_t n2, uint32_t *got1, uint32_t *got2) { (void)n1; (void)n2; *got1 = *got2 = 0; }
 void cart_boot_stats(uint32_t out[4]) { out[0] = out[1] = out[2] = out[3] = 0; }
@@ -1259,6 +1249,7 @@ void cart_init(void)
 	gpio_init_mask(ALL_GPIO_MASK);
 	gpio_set_dir(DSRAM_PIN, GPIO_OUT);
 	gpio_put(DSRAM_PIN, true);
+	gpio_set_outover(DSRAM_PIN, GPIO_OVERRIDE_HIGH);   // so core 1 may write GPIO_OUT whole
 
 	// the console is fed the parking program until the menu is ready for it
 	core1_stop();               // (left over from before a soft reset)

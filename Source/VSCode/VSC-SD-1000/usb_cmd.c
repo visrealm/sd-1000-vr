@@ -142,7 +142,7 @@ static void result(int rc)
   else if (rc == 1) out("OK but the console was not seen restarting - press its reset button\r\n");
   else if (rc == -1) out("ERR no console (cart not in a powered ColecoVision)\r\n");
   else if (rc == -3) out("ERR file not found\r\n");
-  else if (rc == -4) out("ERR file too big (256k max)\r\n");
+  else if (rc == -4) out("ERR file too big (192k max)\r\n");
   else out("ERR could not read the file\r\n");
 }
 

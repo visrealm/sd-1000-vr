@@ -1,9 +1,11 @@
 /* PiCOLECO memory map (derived from the pico-sdk 2.2.0 rp2040 memmap_default.ld).
  *
- * The whole 256k of main RAM is the cartridge ROM buffer, so that a 256k
- * MegaCart can be served from RAM exactly like the smaller ROMs are.
- * Everything the firmware itself needs at all times (vector table, .data,
- * .bss, both stacks) lives in the 8k of "scratch" RAM above it.
+ * The bottom 192k of main RAM is the cartridge ROM buffer. The top 64k holds
+ * all of the firmware's code and constants (copied there from flash at boot,
+ * as .data), so that core 0 never reads the flash while a game runs: pages of
+ * big ROMs are read from the flash by core 1, which has to have it to itself.
+ * Only boot code and the menu's ROM image stay in the flash.
+ * The serving loops, .bss and both stacks live in the 8k of "scratch" RAM.
  *
  * State that is only needed while no game is loaded (flash FS map, directory
  * listing, FatFS scratch...) lives in the ".svc" zone, which overlays the top
@@ -12,7 +14,8 @@
 MEMORY
 {
     INCLUDE "pico_flash_region.ld"
-    ROMBUF(rwx) : ORIGIN = 0x20000000, LENGTH = 256k
+    ROMBUF(rwx) : ORIGIN = 0x20000000, LENGTH = 192k
+    CODE(rwx) : ORIGIN = 0x20030000, LENGTH = 64k
     RAM(rwx) : ORIGIN = 0x20040000, LENGTH = 8k
 }
 
@@ -53,18 +56,8 @@ SECTIONS
         KEEP (*(.embedded_block))
         __embedded_block_end = .;
         KEEP (*(.reset))
-        /* PiCOLECO: the USB stack and mutex code the SDK normally copies to RAM
-         * for speed run from flash instead; RAM is too precious here. (Flash
-         * is only ever busy with interrupts off, and never on core 1.) */
-        *dcd_rp2040.c.o*(.time_critical*)
-        *rp2040_usb.c.o*(.time_critical*)
-        *usbd.c.o*(.time_critical*)
-        *mutex.c.o*(.time_critical*)
-        /* TODO revisit this now memset/memcpy/float in ROM */
-        /* bit of a hack right now to exclude all floating point and time critical (e.g. memset, memcpy) code from
-         * FLASH ... we will include any thing excluded here in .data below by default */
+        /* (everything else runs from RAM: .data below) */
         *(.init)
-        *(EXCLUDE_FILE(*libgcc.a: *libc.a:*lib_a-mem*.o *libm.a:) .text*)
         *(.fini)
         /* Pull all c'tors into .text */
         *crtbegin.o(.ctors)
@@ -105,7 +98,8 @@ SECTIONS
     } > FLASH
 
     .rodata : {
-        *(EXCLUDE_FILE(*libgcc.a: *libc.a:*lib_a-mem*.o *libm.a:) .rodata*)
+        /* the menu's ROM image: only read while the menu is put in ROM[] */
+        *(.rodata.menu_rom)
         . = ALIGN(4);
         *(SORT_BY_ALIGNMENT(SORT_BY_NAME(.flashdata*)))
         . = ALIGN(4);
@@ -163,9 +157,16 @@ SECTIONS
         __data_start__ = .;
         *(vtable)
 
-        *(.time_critical*)
-
-        /* remaining .text and .rodata; i.e. stuff we exclude above because we want it in RAM */
+        /* the SDK's own "time critical" code (USB, mutexes) is not ours: it
+         * goes here, and the scratch RAM keeps only the serving loops */
+        *dcd_rp2040.c.o*(.time_critical*)
+        *rp2040_usb.c.o*(.time_critical*)
+        *usbd.c.o*(.time_critical*)
+        *mutex.c.o*(.time_critical*)
+        *libc.a:*(.time_critical*)
+        *libgcc.a:*(.time_critical*)
+        *pico_*.c.o*(.time_critical*)
+        *hardware_*.c.o*(.time_critical*)
         *(.text*)
         . = ALIGN(4);
         *(.rodata*)
@@ -185,20 +186,20 @@ SECTIONS
         . = ALIGN(4);
         *(.jcr)
         . = ALIGN(4);
-    } > RAM AT> FLASH
+    } > CODE AT> FLASH
 
     .tdata : {
         . = ALIGN(4);
 		*(.tdata .tdata.* .gnu.linkonce.td.*)
         /* All data end */
         __tdata_end = .;
-    } > RAM AT> FLASH
+    } > CODE AT> FLASH
     PROVIDE(__data_end__ = .);
 
     /* __etext is (for backwards compatibility) the name of the .data init source pointer (...) */
     __etext = LOADADDR(.data);
 
-    /* Cartridge ROM buffer: all of main RAM, with the service zone on top.
+    /* Cartridge ROM buffer: 192k of main RAM, with the service zone on top.
        (Listed before .bss so that it gets first pick of the input sections.) */
     PROVIDE(ROM = ORIGIN(ROMBUF));
     .svc (NOLOAD) :
@@ -243,8 +244,10 @@ SECTIONS
     __HeapLimit = .;
 
     /* Start and end symbols must be word-aligned */
+    /* the loops that serve the console's bus, out of core 0's way */
     .scratch_x : {
         __scratch_x_start__ = .;
+        *(.time_critical*)
         *(.scratch_x.*)
         . = ALIGN(4);
         __scratch_x_end__ = .;

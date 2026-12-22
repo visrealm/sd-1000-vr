@@ -65,6 +65,7 @@ pico_set_linker_script(SD1000_cart ${CMAKE_CURRENT_SOURCE_DIR}/memmap_sd1000.ld)
 target_sources(SD1000_cart PUBLIC
     ${CMAKE_CURRENT_LIST_DIR}/main.c
     ${CMAKE_CURRENT_LIST_DIR}/sega_cart.c
+    ${CMAKE_CURRENT_LIST_DIR}/serve_flash.S
     ${CMAKE_CURRENT_LIST_DIR}/msc_disk.c
     ${CMAKE_CURRENT_LIST_DIR}/usb_cmd.c
     ${CMAKE_CURRENT_LIST_DIR}/usb_descriptors.c

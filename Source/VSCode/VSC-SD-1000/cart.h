@@ -18,7 +18,7 @@
 #define PICOLECO_VERSION "1.03-vr"
 
 #define FLAG_MASK       0x0F000000L
-#define ROM_SIZE        (256*1024)
+#define ROM_SIZE        (192*1024)
 
 extern unsigned char ROM[];     // all of main RAM (memmap_picoleco.ld)
 
