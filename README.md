@@ -50,6 +50,7 @@ responsibility for damage to your console, your PC, your cart or anything else, 
 
 ## Installing the firmware
 
+Get `SD1000_cart.uf2` from the latest build under the repository's Actions tab (or build it, below).
 Hold the button on the Pico while connecting it to the PC, and copy `SD1000_cart.uf2` onto the drive
 that appears. If the cart already runs SD-1000-VR, `sd1000.py bootsel` puts it in that mode without
 the button.
