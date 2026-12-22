@@ -13,7 +13,16 @@ an F18A is put to use when it is there, and neither is required.
 
 So far it has been tested on an SC-3000H only.
 
-![The cart](https://raw.githubusercontent.com/aotta/SD-1000/main/Pictures/sega0.jpg)
+| | |
+|---|---|
+| ![Title screen](Pictures/vr/title.png) | ![The menu in 80x48](Pictures/vr/menu-80x48.png) |
+| Title screen | The menu in 80x48 on a PICO9918, with the details panel |
+| ![The menu in 40x24](Pictures/vr/menu-40x24.png) | ![The PC control panel](Pictures/vr/gui.png) |
+| The menu in 40x24 (`columns=40`, `rows=24`) | `tools/sd1000_gui.py`, the PC control panel |
+
+![The cart](Pictures/sega0.jpg)
+
+The cart (photo from the original project)
 
 ## What is different from SD-1000
 
@@ -47,6 +56,7 @@ with its diode, and has been without trouble. I see no risk in it, but see the d
 This is a hobby project, provided as it is, with no warranty of any kind. You build and use it at your
 own risk. Neither the author of this fork nor the author of the original project accepts
 responsibility for damage to your console, your PC, your cart or anything else, however it is caused.
+See `LICENSE` for the terms.
 
 ## Installing the firmware
 
