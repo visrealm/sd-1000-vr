@@ -536,7 +536,7 @@ static int page_len = 20;       // entries per page: the menu says how many it s
 #define OPT_ROW24 2
 #define OPT_NOTITLE 4
 #define OPT_NOEXT 16
-#define OPT_BIG 32        // ROMs over 192k, partly served from flash
+#define OPT_NOBIG 32      // no ROMs over 192k (those are partly served from flash)
 static uint8_t menu_opts;
 static uint8_t vdp_kind, vdp_ver;     // as the menu reports them: 1 TMS9928A, 2 F18A, 3 PICO9918; its firmware version
 static int lastpos;
@@ -554,9 +554,9 @@ static void utoa_dec(char *dst, unsigned v) {    // sprintf("%d") without draggi
 	*dst = 0;
 }
 
-// A ROM over 192k that can be run partly from flash: big_roms=on
+// A ROM over 192k that can be run partly from flash (unless big_roms=off)
 static bool big_ok(uint32_t size) {
-	return (menu_opts & OPT_BIG) && size <= ROM_MAX;
+	return !(menu_opts & OPT_NOBIG) && size <= ROM_MAX;
 }
 static void put_field(unsigned char *d, const char *s, int n) {
 	int i = 0;
@@ -710,7 +710,7 @@ static void detail_row(int row, const char *s) {
 //   rows=24           80x24 on a PICO9918 that could do 80x48
 //   title=off         no title screen
 //   extensions=off    list names without .sg / .sc / .rom / .bin
-//   big_roms=on       ROMs over 192k too (partly served from flash)
+//   big_roms=off      no ROMs over 192k (they are partly served from flash)
 //   key1=Games/x.sg   key 1 (also 0-9, * and #) starts that ROM, from the title or the menu
 // Anything else is ignored (so # starts a comment).
 static bool cfg_stale = true;
@@ -749,7 +749,7 @@ static void menu_config(void) {
 			else if (!strcmp(k, "rows") && cfg_is(v, "24")) menu_opts |= OPT_ROW24;
 			else if (!strcmp(k, "title") && cfg_is(v, "off")) menu_opts |= OPT_NOTITLE;
 			else if (!strcmp(k, "extensions") && cfg_is(v, "off")) menu_opts |= OPT_NOEXT;
-			else if (!strcmp(k, "big_roms") && cfg_is(v, "on")) menu_opts |= OPT_BIG;
+			else if (!strcmp(k, "big_roms") && cfg_is(v, "off")) menu_opts |= OPT_NOBIG;
 			else if (!strncmp(k, "key", 3) && k[3] && !k[4] && *v) {
 				int n = k[3] >= '0' && k[3] <= '9' ? k[3] - '0' : k[3] == '*' ? 10 : k[3] == '#' ? 11 : -1;
 				if (*v == '/') v++;
@@ -910,7 +910,7 @@ static int load_game(void) {
 		return 0;
 	}
 	if (entry->size > ROM_SIZE && !big_ok(entry->size)) {
-		menu_msg = (menu_opts & OPT_BIG) ? "TOO BIG (1M MAX)" : "TOO BIG (192K MAX)";
+		menu_msg = (menu_opts & OPT_NOBIG) ? "TOO BIG (192K MAX)" : "TOO BIG (1M MAX)";
 		return 0;
 	}
 	// open by the 8.3 name: it always fits

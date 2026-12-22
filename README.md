@@ -23,7 +23,7 @@ So far it has been tested on an SC-3000H only.
   return to the menu. There is a command line tool and a small window for it.
 * **A new menu**: folders, long file names, a details panel, free space, and live updates when the PC
   changes the files. 80x48 text on a PICO9918, 80x24 on an F18A, 40x24 on a TMS9918A/9928A.
-* **Sega mapper ROMs**: up to 192K straight from the Pico's memory, and up to 1M with `big_roms=on`
+* **Sega mapper ROMs**: up to 192K straight from the Pico's memory, and up to 1M partly from flash
   (see below).
 * **Settings** in a text file on the cart, including keys that start a ROM directly.
 * **PICO9918 aware**: the menu resets a PICO9918 to its configured state, and locks it again before a
@@ -92,7 +92,7 @@ the next time the menu starts.
     rows=24             80x24 on a PICO9918 that could show 80x48
     title=off           no title screen
     extensions=off      list names without .sg, .sc, .rom, .bin
-    big_roms=on         also run Sega mapper ROMs over 192K (see below)
+    big_roms=off        do not run Sega mapper ROMs over 192K (see below)
     key1=Games/x.sg     key 1 starts that ROM; key0 to key9, key* and key# are available
 
 A key with a ROM works from the title screen and from the menu. Held down at power on, it starts the
@@ -102,7 +102,7 @@ ROM as soon as the cart is up. Lines that are not settings are ignored, so `#` c
 
 The method is from [mvancopp1's fork](https://github.com/mvancopp1/PiCOLECO) of PiCOLECO.
 
-Off unless `big_roms=on` is set. ROMs up to 192K run entirely from the Pico's memory. A bigger Sega
+On unless `big_roms=off` is set. ROMs up to 192K run entirely from the Pico's memory. A bigger Sega
 mapper ROM, up to 1M, has its first 176K (11 pages) in memory and the rest read from the flash chip
 while it runs, with the flash chip at 120 MHz, faster than the firmware otherwise runs it.
 

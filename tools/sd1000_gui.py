@@ -130,7 +130,7 @@ class App:
 
         # menu settings: each box is one line of SD1000.CFG on the cart
         self.OPTS = (("columns", "40", 1, "40 columns"), ("rows", "24", 2, "24 rows"), ("title", "off", 4, "No title screen"),
-                     ("extensions", "off", 16, "Hide extensions"), ("big_roms", "on", 32, "ROMs over 192K"))
+                     ("extensions", "off", 16, "Hide extensions"), ("big_roms", "off", 32, "No ROMs over 192K"))
         self.optvar = {}
         self.opts_seen = None
         mset = ttk.LabelFrame(root, text="Menu settings (SD1000.CFG)", padding=8)
