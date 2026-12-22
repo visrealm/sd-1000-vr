@@ -590,10 +590,10 @@ static void filelist(DIR_ENTRY* en, int da, int a)
 		const char *type = "";
 		if (e->isDir) {
 			d[0] = 1;
-			put_right(d + 1, strcmp(e->filename, "..") ? "<DIR>" : "<UP>", 6);
+			put_right(d + 1, strcmp(e->filename, "..") ? "<DIR> " : "<UP> ", 6);
 		} else {
 			utoa_dec(txt, (e->size + 1023) / 1024);
-			strcat(txt, "K");
+			strcat(txt, e->size > ROM_SIZE && big_ok(e->size) ? "K*" : "K ");   // *: runs partly from flash
 			put_right(d + 1, txt, 6);
 			if (e->size > ROM_SIZE) {
 				if (big_ok(e->size)) type = "Mapper"; else { d[0] = 2; type = "TOO BIG"; }

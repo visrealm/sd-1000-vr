@@ -74,7 +74,8 @@ In the menu:
 | A key given a ROM in `SD1000.CFG` | start that ROM |
 
 `..` at the top of a folder goes back up. With 80 columns the list shows the size and the type of each
-ROM. Entries are dimmed when they cannot run, such as a ROM too big for the cart. With 48 rows a panel
+ROM. Entries are dimmed when they cannot run, such as a ROM too big for the cart. A `*` after
+the size marks a ROM that runs partly from flash (see below). With 48 rows a panel
 below the list describes the selected file: exact size, type and bank count, and CRC32.
 
 The title bar shows a USB symbol while a PC is connected. The button on the cart restarts it and
