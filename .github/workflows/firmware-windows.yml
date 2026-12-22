@@ -1,0 +1,26 @@
+name: Firmware Windows
+
+on:
+  push:
+    branches: [ '**' ]
+    # Paths that cannot change the firmware binary. A pull request runs everything regardless.
+    paths-ignore:
+      - '**.md'
+      - 'tools/sd1000.py'
+      - 'tools/sd1000_gui.py'
+  pull_request:
+    branches: [ '**' ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-common.yml
+    with:
+      artifact-name-suffix: windows
+      run-windows: true
+      run-linux: false
+      run-macos: false

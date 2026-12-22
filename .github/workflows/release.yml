@@ -1,0 +1,15 @@
+name: Release Build
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-common.yml
+    with:
+      artifact-name-suffix: release
+      run-windows: false
+      run-linux: true
+      run-macos: false
