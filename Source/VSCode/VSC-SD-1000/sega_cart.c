@@ -442,6 +442,28 @@ static int is_valid_file(char *filename) {
 
 SVC_BSS static char errorBuf[40];
 
+// Adds up the files in folder p and the folders in it: bytes of every
+// file, and how many are ROMs. p is the global path, put back as it was.
+static void dir_scan(char *p, int depth, uint32_t *bytes, unsigned *roms) {
+	DIR d;
+	size_t len = strlen(p);
+	if (f_opendir(&d, p) != FR_OK) return;
+	while (f_readdir(&d, &fno) == FR_OK && fno.fname[0]) {
+		if (fno.fattrib & (AM_HID | AM_SYS)) continue;
+		if (fno.fattrib & AM_DIR) {
+			if (depth < 4 && len + 2 + strlen(fno.fname) < sizeof(path)) {
+				p[len] = '/'; strcpy(p + len + 1, fno.fname);
+				dir_scan(p, depth + 1, bytes, roms);
+				p[len] = 0;
+			}
+		} else {
+			*bytes += fno.fsize;
+			if (is_valid_file(fno.fname)) (*roms)++;
+		}
+	}
+	f_closedir(&d);
+}
+
 static int read_directory(char *dirpath) {
 	int ret = 0;
 	num_dir_entries = 0;
@@ -582,6 +604,15 @@ static void filelist(DIR_ENTRY* en, int da, int a)
 	if (f_mount(&probe_fs, "", 1) == FR_OK) {
 		DWORD ncl; FATFS *fs;
 		if (f_getfree("", &ncl, &fs) == FR_OK) free_kb = ncl * fs->csize / 2;
+		// a folder's size is what is in it
+		for (int i = 0; i < n; i++) {
+			DIR_ENTRY *e = &en[da + i];
+			if (!e->isDir || !strcmp(e->filename, "..")) continue;
+			uint32_t bytes = 0; unsigned roms = 0;
+			strcpy(path, curPath); strcat(path, "/"); strcat(path, e->filename);
+			dir_scan(path, 0, &bytes, &roms);
+			e->size = bytes;
+		}
 		f_mount(0, "", 1);
 	}
 	for (int i = 0; i < n; i++) {
@@ -590,7 +621,12 @@ static void filelist(DIR_ENTRY* en, int da, int a)
 		const char *type = "";
 		if (e->isDir) {
 			d[0] = 1;
-			put_right(d + 1, strcmp(e->filename, "..") ? "<DIR> " : "<UP> ", 6);
+			if (strcmp(e->filename, "..")) {
+				utoa_dec(txt, (e->size + 1023) / 1024);
+				strcat(txt, "K ");
+				put_right(d + 1, txt, 6);
+				type = "<DIR>";
+			} else type = "<UP>";
 		} else {
 			utoa_dec(txt, (e->size + 1023) / 1024);
 			strcat(txt, e->size > ROM_SIZE && big_ok(e->size) ? "K*" : "K ");   // *: runs partly from flash
@@ -770,7 +806,13 @@ static void render_detail(int numfile) {
 	strcpy(txt, "Name:   "); text_add(txt, e->long_filename);
 	detail_row(0, txt);
 	if (e->isDir) {
-		detail_row(1, strcmp(e->filename, "..") ? "Folder" : "Back to the folder above");
+		if (!strcmp(e->filename, "..")) { detail_row(1, "Back to the folder above"); return; }
+		uint32_t bytes = 0; unsigned roms = 0;
+		strcpy(path, curPath); strcat(path, "/"); strcat(path, e->filename);
+		if (f_mount(&probe_fs, "", 1) == FR_OK) { dir_scan(path, 0, &bytes, &roms); f_mount(0, "", 1); }
+		strcpy(txt, "Size:   "); text_num(txt, bytes); text_add(txt, " bytes     Type: Folder, ");
+		text_num(txt, roms); text_add(txt, roms == 1 ? " ROM" : " ROMs");
+		detail_row(1, txt);
 		return;
 	}
 	uint32_t crc = 0xFFFFFFFF, done = 0;
