@@ -22,10 +22,26 @@
 #include "fatfs_disk.h"
 
 #include <stdio.h>
+#include <string.h>
+#include <strings.h>
 #include "pico/stdlib.h"
 #include "hardware/flash.h"
 
 bool flashfs_is_mounted = false;
+
+#define VOLUME_LABEL "SD-1000-VR"
+#define OLD_LABEL    "SD-1000"     // what drives made before were called
+
+// a drive still named as before gets the new name (its files stay as they are)
+static void relabel_old_drive(void)
+{
+    FATFS fs;
+    char label[12];
+    if (f_mount(&fs, "", 1) != FR_OK) return;
+    if (f_getlabel("", label, 0) == FR_OK && !strcasecmp(label, OLD_LABEL))
+        f_setlabel(VOLUME_LABEL);
+    f_mount(0, "", 0);
+}
 
 bool mount_fatfs_disk()
 {
@@ -35,6 +51,7 @@ bool mount_fatfs_disk()
         return false;
     }
     flashfs_is_mounted = true;
+    relabel_old_drive();
     return true;
 }
 
@@ -63,7 +80,7 @@ void create_fatfs_disk()
     /* Format the default drive with default parameters */
     res = f_mkfs("", 0, work, sizeof work);
     f_mount(&fs, "", 0);
-    f_setlabel("SD-1000");
+    f_setlabel(VOLUME_LABEL);
     res = f_open(&fil, "WELCOME.TXT", FA_CREATE_NEW | FA_WRITE);
     f_puts("Colecovision PicoCart\r\n(c)2024 AOtta\r\nDrag ROM files in here!\r\n", &fil);
     f_close(&fil);

@@ -15,7 +15,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define PICOLECO_VERSION "1.03-vr"
+#define PICOLECO_VERSION "2.0.0-vr"
 
 #define FLAG_MASK       0x0F000000L
 #define ROM_SIZE        (192*1024)
