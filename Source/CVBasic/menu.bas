@@ -4,7 +4,7 @@
 	' Runs out of the cartridge's RAM. Based on the original SD-1000 menu
 	' (splash.bas) by Andrea Ottaviani.
 	'
-	' - Title screen: SD-1000 title, fork / version / VDP lines
+	' - Title screen: title.bas (tools/mktitle.py), plus version / VDP lines
 	' - File list: 80x48 on a PICO9918 (firmware 1.1+), 80x24 on an F18A,
 	'   40x24 on a TMS9928A
 	'
@@ -115,25 +115,22 @@
 	IF have_fw THEN opts = PEEK(#INFO_OPTS)
 
 	IF (opts AND 4) = 0 THEN	' title=off skips all of this
-		MODE 0
+		MODE 1
 		SCREEN DISABLE
-		CLS
-		PRINT AT 32 * 4 + 7, "SD-1000  MultiCART"
-		PRINT AT 32 * 6 + 6, "by Andrea Ottaviani"
-		PRINT AT 32 * 10 + 2, "SD-1000-VR fork by visrealm"
+		GOSUB title_draw	' (rows 20-23 are left for these lines)
+		ty = 22 : tcol = $E1
 		IF vdp_type = VDP_PICO THEN
-			PRINT AT 32 * 20 + 8, "PICO9918 detected"
+			#src = VARPTR title_pico(0) : GOSUB title_center
 		ELSEIF vdp_type = VDP_F18A THEN
-			PRINT AT 32 * 20 + 10, "F18A detected"
+			#src = VARPTR title_f18a(0) : GOSUB title_center
 		END IF
 		IF have_fw THEN
 			' "version  build date", centred
 			lv = 0 : WHILE PEEK(#INFO_VER + lv) <> 0 AND lv < 16 : lv = lv + 1 : WEND
 			lb = 0 : WHILE PEEK(#INFO_BLD + lb) <> 0 AND lb < 16 : lb = lb + 1 : WEND
-			#va = $1800 + 32 * 14 + (30 - lv - lb) / 2
-			FOR i = 0 TO lv - 1 : VPOKE #va + i, PEEK(#INFO_VER + i) : NEXT i
-			#va = #va + lv + 2
-			FOR i = 0 TO lb - 1 : VPOKE #va + i, PEEK(#INFO_BLD + i) : NEXT i
+			ty = 20 : tcol = $E1 : tx = (30 - lv - lb) / 2
+			#src = #INFO_VER : tn = lv : GOSUB title_mem
+			tx = tx + 2 : #src = #INFO_BLD : tn = lb : GOSUB title_mem
 		END IF
 
 		SCREEN ENABLE
@@ -622,6 +619,28 @@ vdp_detect:	PROCEDURE
 	c = USR RDVST
 	END
 
+title_center:	PROCEDURE
+	tn = 0
+	WHILE PEEK(#src + tn) : tn = tn + 1 : WEND
+	tx = (32 - tn) / 2
+	GOSUB title_mem
+	END
+
+	' tn characters from #src at (tx, ty), colour tcol; tx moves on
+title_mem:	PROCEDURE
+	FOR i = 0 TO tn - 1
+		c = PEEK(#src + i)
+		IF c < 32 OR c > 126 THEN c = 32
+		#va = (ty * 32 + tx) * 8
+		#g = VARPTR title_font((c - 32) * 8)
+		FOR j = 0 TO 7
+			VPOKE #va + j, PEEK(#g + j)
+			VPOKE #va + j + $2000, tcol
+		NEXT j
+		tx = tx + 1
+	NEXT i
+	END
+
 jingle:	PROCEDURE
 	FOR i = 1 TO 2
 		IF i = 1 THEN #c = 477 ELSE #c = 239
@@ -670,3 +689,8 @@ box_glyphs:
 	ASM cvb_LIST_CHARS: EQU $8000
 	ASM cvb_LIST_ATTRS: EQU $9000
 	ASM cvb_DETAIL_CHARS: EQU $9D00
+
+title_pico:	DATA BYTE "PICO9918 detected",0
+title_f18a:	DATA BYTE "F18A detected",0
+
+	include "title.bas"

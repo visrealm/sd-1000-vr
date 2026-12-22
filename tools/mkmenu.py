@@ -21,7 +21,8 @@ def main():
     lib = os.path.abspath(sys.argv[2] if len(sys.argv) == 3 else sys.argv[1])
     exe = ".exe" if os.name == "nt" else ""
     with tempfile.TemporaryDirectory() as tmp:
-        shutil.copy(os.path.join(src, "menu.bas"), tmp)
+        for f in ("menu.bas", "title.bas"):
+            shutil.copy(os.path.join(src, f), tmp)
         subprocess.check_call([os.path.join(tc, "cvbasic" + exe), "--sg1000", "menu.bas", "menu.asm",
                                lib.replace(os.sep, "/") + "/"], cwd=tmp)
         asm = os.path.join(tmp, "menu.asm")

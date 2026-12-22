@@ -160,6 +160,11 @@ the [visrealm fork of CVBasic](https://github.com/visrealm/CVBasic) and
 
     python tools/mkmenu.py <folder with cvbasic and gasm80> [<CVBasic library folder>]
 
+The title screen is `Source/CVBasic/title.bas`, drawn by `tools/mktitle.py` (it needs Pillow,
+`pip install pillow`, and takes its font from the CVBasic prologue):
+
+    python tools/mktitle.py SD-1000 "SC-3000 / SG-1000 multicart" <CVBasic library folder>/cvbasic_prologue.asm Source/CVBasic/title.bas [preview.png]
+
 Memory: the bottom 192K of the Pico's RAM holds the ROM, the top 64K all of the firmware's code (so
 that nothing but the game's own pages ever reads the flash while a game runs), and the loops that serve
 the console's bus run from the 8K of scratch RAM (see `memmap_sd1000.ld`). Pages of big ROMs are served
