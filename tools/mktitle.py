@@ -16,7 +16,10 @@ def load_font(path):
     s = open(path).read()
     i = s.index("font_bitmaps:")
     rows = re.findall(r"db\s+((?:\$[0-9a-fA-F]{2},?){8})", s[i:i + 20000])[:96]
-    return [[int(b[1:], 16) for b in r.split(",")] for r in rows]
+    font = [[int(b[1:], 16) for b in r.split(",")] for r in rows]
+    if font[ord(">") - 32] == [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08, 0x00]:
+        font[ord(">") - 32] = [0x80, 0x40, 0x20, 0x10, 0x20, 0x40, 0x80, 0x00]   # lined up with "<" (as mkmenu.py does)
+    return font
 
 
 class Canvas:

@@ -30,6 +30,8 @@ def main():
             text = f.read()
         # the SG-1000 has no BIOS font: MODE 0 needs CVBasic's own
         text = text.replace("INCLUDE_FONT_DATA: equ 0", "INCLUDE_FONT_DATA: equ 1", 1)
+        # ">" sits in the font's rightmost columns, which 6-pixel text modes cut off: line it up with "<"
+        text = text.replace("db $08,$04,$02,$01,$02,$04,$08,$00", "db $80,$40,$20,$10,$20,$40,$80,$00", 1)
         with open(asm, "w") as f:
             f.write(text)
         subprocess.check_call([os.path.join(tc, "gasm80" + exe), "menu.asm", "-o", "menu.rom"], cwd=tmp)
