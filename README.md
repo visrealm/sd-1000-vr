@@ -60,10 +60,13 @@ See `LICENSE` for the terms.
 
 ## Installing the firmware
 
-Get `SD1000_cart.uf2` from the latest build under the repository's Actions tab (or build it, below).
-Hold the button on the Pico while connecting it to the PC, and copy `SD1000_cart.uf2` onto the drive
-that appears. If the cart already runs SD-1000-VR, `sd1000.py bootsel` puts it in that mode without
-the button.
+Get the `.uf2` file from the [latest release](https://github.com/visrealm/sd-1000-vr/releases/latest). Hold
+the button on the Pico while connecting it to the PC, and copy the `.uf2` file onto the drive that
+appears. If the cart already runs SD-1000-VR, `sd1000.py bootsel` puts it in that mode without the button.
+
+Firmware files are published on the repository's Releases page, not kept in the repository. Between
+releases, the `firmware-linux` artifact of the latest run under Actions is a current build, or build
+it yourself (see below).
 
 A new cart formats its storage the first time it is connected to a PC. Storage that already holds
 data is never formatted unasked: if the cart cannot read it, `sd1000.py info` reports
