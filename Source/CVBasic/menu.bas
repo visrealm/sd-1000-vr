@@ -193,16 +193,17 @@ main_loop:
 	' ------------------------------------------------------------------
 run_entry:	PROCEDURE
 	#ent = #ENTRIES + sel * ENT_LEN
-	IF (PEEK(#ent) AND 1) = 0 THEN
+	isdir = PEEK(#ent) AND 1	' (read now: opening a folder replaces the entries)
+	IF isdir = 0 THEN
 		c = 32 : GOSUB line_fill
 		col = 1 : #src = VARPTR msg_loading(0) : GOSUB line_str
 		#src = #ent + ENT_NAME : n = name_w : GOSUB line_mem
 		row = rows - 1 : attr = ATTR_BAR : inv = 128 : GOSUB line_out
 	END IF
 	POKE #SELECT, sel + 1
-	IF (PEEK(#ent) AND 1) = 0 THEN GOSUB vdp_relock
+	IF isdir = 0 THEN GOSUB vdp_relock
 	cmd = CMD_RUN : GOSUB do_cmd
-	IF (PEEK(#ent) AND 1) = 0 THEN GOSUB menu_back
+	IF isdir = 0 THEN GOSUB menu_back	' the ROM did not start
 	IF PEEK(#INFO_STAT) THEN
 		c = 32 : GOSUB line_fill
 		col = 1 : #src = #INFO_MSG : n = 32 : GOSUB line_mem
