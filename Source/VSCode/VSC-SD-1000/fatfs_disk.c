@@ -32,14 +32,54 @@ bool flashfs_is_mounted = false;
 #define VOLUME_LABEL "SD-1000-VR"
 #define OLD_LABEL    "SD-1000"     // what drives made before were called
 
-// a drive still named as before gets the new name (its files stay as they are)
-static void relabel_old_drive(void)
+// Windows marks a FAT volume "dirty" while it has writes outstanding and marks
+// it clean again a little later, or on eject. The drive disappears when a game
+// is loaded or the cart is unplugged, often before that happens, and the flag
+// stays in flash: the next PC then offers to "scan and fix" the drive. Every
+// sector write here is complete once acknowledged, so the flags are cleared
+// whenever no PC has the drive open (only sectors that need it are rewritten).
+static void clear_dirty_flags(FATFS *fs)
+{
+    BYTE buf[SECTOR_SIZE];
+    bool changed = false;
+
+    // boot sector: BS_Reserved1 bit 0 ("volume dirty")
+    UINT nt_flags = fs->fs_type == FS_FAT32 ? 0x41 : 0x25;
+    if (fatfs_disk_read(buf, fs->volbase, 1) == RES_OK && (buf[nt_flags] & 0x01)) {
+        buf[nt_flags] &= ~0x01;
+        fatfs_disk_write(buf, fs->volbase, 1);
+        changed = true;
+    }
+
+    // FAT[1]: the "clean shutdown" bit (FAT16 bit 15, FAT32 bit 27; FAT12 has none)
+    if (fs->fs_type == FS_FAT16 || fs->fs_type == FS_FAT32) {
+        UINT at = fs->fs_type == FS_FAT32 ? 7 : 3;      // byte holding that bit
+        BYTE bit = fs->fs_type == FS_FAT32 ? 0x08 : 0x80;
+        for (UINT i = 0; i < fs->n_fats; i++) {
+            LBA_t sect = fs->fatbase + (LBA_t)i * fs->fsize;
+            if (fatfs_disk_read(buf, sect, 1) == RES_OK && !(buf[at] & bit)) {
+                buf[at] |= bit;
+                fatfs_disk_write(buf, sect, 1);
+                changed = true;
+            }
+        }
+    }
+
+    if (changed) fatfs_disk_sync();
+}
+
+// Tidy the drive before a PC sees it: a drive still named as before gets the
+// new name (its files stay as they are), and stale dirty flags are cleared.
+// Only while the drive is writable (the service zone is alive).
+void fatfs_disk_tidy(void)
 {
     FATFS fs;
     char label[12];
+    if (!flashfs_is_mounted || !flash_fs_attached()) return;
     if (f_mount(&fs, "", 1) != FR_OK) return;
     if (f_getlabel("", label, 0) == FR_OK && !strcasecmp(label, OLD_LABEL))
         f_setlabel(VOLUME_LABEL);
+    clear_dirty_flags(&fs);
     f_mount(0, "", 0);
 }
 
@@ -51,7 +91,7 @@ bool mount_fatfs_disk()
         return false;
     }
     flashfs_is_mounted = true;
-    relabel_old_drive();
+    fatfs_disk_tidy();
     return true;
 }
 

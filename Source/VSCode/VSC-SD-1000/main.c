@@ -144,6 +144,9 @@ void tud_mount_cb(void)
     create_fatfs_disk();
     msc_set_media(false);
     msc_set_media(true);
+  } else if (cart_svc_active() && fatfs_is_mounted()) {
+    // a new PC has not read anything yet: drop dirty flags left by the last one
+    fatfs_disk_tidy();
   }
 }
 
