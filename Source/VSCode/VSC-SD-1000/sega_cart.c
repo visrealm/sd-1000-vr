@@ -258,6 +258,7 @@ static void __not_in_flash_func(serve_flat)(void) {
 #define VC_HALVES   525             // half lines in the PICO9918's frame, which is VGA's
 #define VC_INT      193             // the frame interrupt comes as this line starts
 #define VC_SAMPLE   (1 << 4)        // which sample of the status to believe, counted from the end
+#define VC_LATENCY  11              // us from the interrupt to its handler reading the flag, at the least
 #define VC_JUMP     0xDA            // the counter goes from here back to $D5
 static volatile uint32_t __not_in_flash("cart") vc_base, vc_scale;     // us; lines per us, 16.16
 static volatile uint32_t __not_in_flash("cart") vc_flag_at, vc_flags;  // the last status read with the frame flag set
@@ -280,7 +281,7 @@ static inline __attribute__((always_inline)) void sms_port(uint32_t pins) {
 		// of it up to 100 ns before we see the end, so take it from before that
 		uint32_t now = timer_hw->timerawl, seen = 0;
 		do { seen = (seen << 1) | ((pins >> 23) & 1); pins = gpio_get_all(); } while (!(pins & IOR_PIN_MASK));
-		if (seen & VC_SAMPLE) { vc_flag_at = now; vc_flags++; }
+		if (seen & VC_SAMPLE) { vc_flag_at = now - VC_LATENCY; vc_flags++; }
 	} else while (!(gpio_get_all() & IOR_PIN_MASK));
 }
 void __attribute__((noinline)) sms_port_asm(uint32_t pins) { sms_port(pins); }   // for serve_flash.S
