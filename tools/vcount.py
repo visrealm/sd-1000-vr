@@ -11,7 +11,8 @@ from collections import Counter
 
 import sd1000
 
-PAIRS, ROUND = 0xE000, 0xDF00       # where vcount.bas leaves them
+SMS_RAM = 0x2C000 - 0xC000          # from a console address to the cart's, as peek has it
+PAIRS, ROUND = SMS_RAM + 0xD000, SMS_RAM + 0xCF00   # where vcount.bas leaves them
 LINES = 216                         # the PICO9918 counts this far, then says 255 until the next picture
 
 

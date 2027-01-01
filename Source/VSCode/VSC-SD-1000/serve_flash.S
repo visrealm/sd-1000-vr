@@ -42,11 +42,13 @@
 	.equ CTX_MASK,    16
 	.equ CTX_PAGES,   20
 
-	.section .time_critical.serve_flash_asm, "ax", %progbits
-	.global serve_flash_asm
-	.type serve_flash_asm, %function
+/* name: the function. section: where it goes. ram, bits: the address and size of what is at $C000. sms: see to the ports too */
+	.macro	SERVE_FLASH name, section, ram, bits, sms
+	.section \section\().\name, "ax", %progbits
+	.global \name
+	.type \name, %function
 	.thumb_func
-serve_flash_asm:
+\name:
 	cpsid	i
 	ldr	r7, =0xD0000000
 	ldr	r6, =0xD0000080
@@ -55,23 +57,32 @@ serve_flash_asm:
 	mvns	r4, r4
 	mov	r8, r4		
 
-wait:
+wait\@:
 	ldr	r1, [r7, #SIO_IN]
 	lsls	r2, r1, #5		@ MREQ
-	bmi	wait
+	.if \sms
+	bpl	active\@
+	lsls	r2, r1, #2		@ IOR
+	bmi	wait\@
+	mov	r0, r1
+	bl	sms_port_asm
+	b	wait\@
+	.else
+	bmi	wait\@
+	.endif
 
-active:
+active\@:
 	lsls	r2, r1, #7		@ MEMR
-	bmi	notread
+	bmi	notread\@
 	str	r1, [r6, #I0_ACCUM0]
 	ldr	r0, [r6, #I0_PEEK0]
 	ldr	r0, [r0]
 	lsls	r3, r0, #31		@ N: flash page, C: cart RAM
-	bmi	flash
-	bcs	cartram
+	bmi	flash\@
+	bcs	cartram\@
 	ldr	r2, [r6, #I0_PEEK1]
 	ldrb	r2, [r0, r2]
-drive:
+drive\@:
 	lsls	r2, r2, #16
 	str	r2, [r7, #SIO_OUT]
 	str	r5, [r7, #SIO_OE_SET]
@@ -81,20 +92,20 @@ drive:
 	lsls	r2, r0, #7		@ MEMR still down: wait
 	bpl	1b
 2:	str	r5, [r7, #SIO_OE_CLR]
-	b	wait
+	b	wait\@
 
-cartram:
+cartram\@:
 	subs	r0, #2
-	lsls	r2, r1, #21
-	lsrs	r2, r2, #21
+	lsls	r2, r1, #(32 - \bits)
+	lsrs	r2, r2, #(32 - \bits)
 	ldrb	r2, [r0, r2]
-	b	drive
+	b	drive\@
 
-flash:					@ r0 = chunk table + 1, r1 = pins
+flash\@:					@ r0 = chunk table + 1, r1 = pins
 	uxth	r2, r1
 	lsrs	r2, r2, #2
 	cmp	r2, r8
-	beq	held
+	beq	held\@
 	str	r1, [r6, #I1_ACCUM0]
 	ldr	r3, [r6, #I1_PEEK0]
 	ldr	r3, [r0, r3]
@@ -102,18 +113,18 @@ flash:					@ r0 = chunk table + 1, r1 = pins
 	ldr	r3, [r3, r0]
 	mov	r8, r2
 	mov	r9, r3
-held:
+held\@:
 	mov	r3, r9
 	lsls	r0, r1, #30
 	lsrs	r0, r0, #27		@ (a & 3) * 8
 	lsrs	r3, r0
 	lsls	r2, r3, #24
 	lsrs	r2, r2, #24
-	b	drive
+	b	drive\@
 
-notread:				@ MREQ down, MEMR up: a write, or a refresh
+notread\@:				@ MREQ down, MEMR up: a write, or a refresh
 	lsls	r2, r1, #6		@ MEMW
-	bmi	wait
+	bmi	wait\@
 	uxth	r0, r1
 	lsrs	r2, r0, #14
 	cmp	r2, #3
@@ -121,9 +132,9 @@ notread:				@ MREQ down, MEMR up: a write, or a refresh
 	ldr	r2, [r7, #SIO_IN]
 	lsls	r2, r2, #8
 	lsrs	r2, r2, #24
-	ldr	r3, =0x50100800		@ the cart's RAM (MAP_RAM)
-	lsls	r1, r0, #21
-	lsrs	r1, r1, #21
+	ldr	r3, =\ram
+	lsls	r1, r0, #(32 - \bits)
+	lsrs	r1, r1, #(32 - \bits)
 	strb	r2, [r3, r1]
 	ldr	r3, =0xFFFC
 	cmp	r0, r3
@@ -144,7 +155,11 @@ notread:				@ MREQ down, MEMR up: a write, or a refresh
 3:	ldr	r2, [r7, #SIO_IN]
 	lsls	r2, r2, #6
 	bpl	3b
-	b	wait
+	b	wait\@
 
 	.ltorg
-	.size serve_flash_asm, . - serve_flash_asm
+	.size \name, . - \name
+	.endm
+
+	SERVE_FLASH serve_flash_asm, .time_critical, 0x50100800, 11, 0		@ MAP_RAM
+	SERVE_FLASH serve_flash_sms_asm, .text, 0x2002C000, 13, 1	@ SMS_RAM

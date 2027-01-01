@@ -337,10 +337,10 @@ static void execute(char *l)
     }
     out("OK\r\n");
   }
-  else if (!strcmp(c, "peek")) {      // peek <address> <bytes>, decimal: what the console sees in a flat ROM's 64k
+  else if (!strcmp(c, "peek")) {      // peek <address> <bytes>, decimal: the cart's ROM[], which a flat ROM has as the console's 64k
     char *a1 = word(&l), *a2 = word(&l);
     unsigned at = num(a1), n = num(a2);
-    if (!a2 || at + n > 65536) { out("ERR usage: peek <address> <bytes>\r\n"); done(); return; }
+    if (!a2 || at + n > ROM_SIZE) { out("ERR usage: peek <address> <bytes>\r\n"); done(); return; }
     while (n) {
       char hex[65]; unsigned k = 0;
       for (; k < 32 && n; k++, n--, at++) {

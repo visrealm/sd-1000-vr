@@ -128,6 +128,14 @@ and a flash read is too slow for the Z80's opcode fetches. **A page read from fl
 pages and switch the upper ones in for data, and those work. One that runs code from a page above the
 first 11 will crash.
 
+### Master System ROMs
+
+A file ending in `.sms` runs with the Master System's 8K of RAM, its mapper, and its V counter (port
+`$7E`), which the cart answers itself. The picture is up to the VDP: nearly every Master System game
+needs Mode 4, which a TMS9918A or F18A does not have. ROMs up to 176K run from the Pico's memory, and
+bigger ones are as described above. RAM in the cartridge, for saved games, is not supported, and the
+V counter is an NTSC one.
+
 ## From the PC
 
 `tools/sd1000.py` talks to the cart over its serial port. It needs Python 3 and

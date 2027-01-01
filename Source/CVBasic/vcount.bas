@@ -1,4 +1,4 @@
-  ' SC-3000 V counter test. Results at $D000 (raw reads), $E000 (pairs: $7E, PICO9918 line), $DF00 (summary)
+  ' SMS V counter test: pairs of port $7E and the PICO9918's own line at $D000, rounds done at $CF00
   CONST PAIRS = 2048
   MODE 0
   CLS
@@ -19,21 +19,11 @@ again:
     PRINT AT 112,<3>v
   NEXT f
   ASM di
-  ASM ld hl,$D000
-  ASM ld b,0
-  ASM vt1: in a,($7e)
-  ASM ld (hl),a
-  ASM inc hl
-  ASM djnz vt1
-  ASM vt2: in a,($7f)
-  ASM ld (hl),a
-  ASM inc hl
-  ASM djnz vt2
   ASM ld a,3
   ASM out ($bf),a
   ASM ld a,$8f
   ASM out ($bf),a
-  ASM ld hl,$E000
+  ASM ld hl,$D000
   ASM ld bc,2048
   ASM vt3: in a,($7e)
   ASM ld (hl),a
@@ -54,7 +44,7 @@ again:
   #n = 0
   #same = 0
   #one = 0
-  #a = $E000
+  #a = $D000
   FOR #i = 1 TO PAIRS
     v = PEEK(#a)
     l = PEEK(#a + 1)
@@ -74,5 +64,5 @@ again:
   PRINT AT 273,<5>#w
   #rounds = #rounds + 1
   PRINT AT 337,<5>#rounds
-  POKE $DF00, #rounds
+  POKE $CF00, #rounds
   GOTO again

@@ -81,6 +81,12 @@ extern char __svc_code_start__[], __svc_code_end__[], __svc_code_source__[];
 #define MAP_RAM     ((uint8_t *)(USBCTRL_DPRAM_BASE + 0x800))
 #define MAP_RAM_MASK 0x7FF
 #define PAGE        0x4000
+// SMS games always have the mapper, and the SMS's 8k of RAM, repeated up to $FFFF: it's in the
+// page after the last that SMS_PAGES leaves for the ROM. The tables of flash pages are above it.
+// Their loops are in the main RAM with the other code: the 8k of scratch RAM is full.
+#define SMS_PAGES   11
+#define SMS_RAM     (ROM + SMS_PAGES * PAGE)    // serve_flash.S has this address too
+#define SMS_RAM_MASK 0x1FFF
 #define MAX_PAGES   64              // 1M
 #define ROM_MAX     (MAX_PAGES * PAGE)
 
@@ -255,38 +261,34 @@ static volatile uint32_t __not_in_flash("cart") vc_flag_at, vc_flags;  // the la
 static volatile uint32_t __not_in_flash("cart") vc_reads, vc_answer, map_sms;
 static uint8_t __attribute__((section(".data.vcount"))) vc_table[VC_LINES * 2];      // by lines since the interrupt. Two frames, in case core 0 is late
 
-// Flat, and the V counter as well
-static void __not_in_flash_func(serve_flat_sms)(void) {
-	uint32_t pins, addr;
+// A port is being read: answer if it is the V counter, and watch the VDP's status
+static inline __attribute__((always_inline)) void sms_port(uint32_t pins) {
+	if ((pins & 0xFF) == 0x7E) {
+		uint32_t line = ((timer_hw->timerawl - vc_base) * vc_scale) >> 16;
+		if (vc_answer && line < sizeof(vc_table)) {
+			gpio_put_masked(DATA_PIN_MASK, vc_table[line] << 16);
+			SET_DATA_MODE_OUT;
+			while (!(gpio_get_all() & IOR_PIN_MASK));
+			SET_DATA_MODE_IN;
+		} else while (!(gpio_get_all() & IOR_PIN_MASK));
+		vc_reads++;
+	} else if ((pins & 0xFF) == 0xBF) {
+		// bit 7 all through the read: the bus floats at first, and the VDP lets go
+		// of it up to 100 ns before we see the end, so take it from before that
+		uint32_t now = timer_hw->timerawl, seen = 0;
+		do { seen = (seen << 1) | ((pins >> 23) & 1); pins = gpio_get_all(); } while (!(pins & IOR_PIN_MASK));
+		if (seen & VC_SAMPLE) { vc_flag_at = now; vc_flags++; }
+	} else while (!(gpio_get_all() & IOR_PIN_MASK));
+}
+void __attribute__((noinline)) sms_port_asm(uint32_t pins) { sms_port(pins); }   // for serve_flash.S
+
+// The next use of the bus: its pins, with the ports seen to on the way
+static inline __attribute__((always_inline)) uint32_t sms_next(void) {
+	uint32_t pins;
 	while (1) {
 		while (((pins = gpio_get_all()) & (MREQ_PIN_MASK | IOR_PIN_MASK)) == (MREQ_PIN_MASK | IOR_PIN_MASK));
-		if (!(pins & MREQ_PIN_MASK)) {
-			addr = pins & BUS_PIN_MASK;
-			if (!(pins & MEMR_PIN_MASK)) {
-				gpio_put_masked(DATA_PIN_MASK, ROM[addr] << 16);
-				SET_DATA_MODE_OUT;
-				while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
-				SET_DATA_MODE_IN;
-			} else if (!(pins & MEMW_PIN_MASK)) {
-				ROM[addr] = (gpio_get_all() & DATA_PIN_MASK) >> 16;
-				while (!(gpio_get_all() & MEMW_PIN_MASK));
-			}
-		} else if ((pins & 0xFF) == 0x7E) {
-			uint32_t line = ((timer_hw->timerawl - vc_base) * vc_scale) >> 16;
-			if (vc_answer && line < sizeof(vc_table)) {
-				gpio_put_masked(DATA_PIN_MASK, vc_table[line] << 16);
-				SET_DATA_MODE_OUT;
-				while (!(gpio_get_all() & IOR_PIN_MASK));
-				SET_DATA_MODE_IN;
-			} else while (!(gpio_get_all() & IOR_PIN_MASK));
-			vc_reads++;
-		} else if ((pins & 0xFF) == 0xBF) {
-			// bit 7 all through the read: the bus floats at first, and the VDP lets go
-			// of it up to 100 ns before we see the end, so take it from before that
-			uint32_t now = timer_hw->timerawl, seen = 0;
-			do { seen = (seen << 1) | ((pins >> 23) & 1); pins = gpio_get_all(); } while (!(pins & IOR_PIN_MASK));
-			if (seen & VC_SAMPLE) { vc_flag_at = now; vc_flags++; }
-		} else while (!(gpio_get_all() & IOR_PIN_MASK));
+		if (!(pins & MREQ_PIN_MASK)) return pins;
+		sms_port(pins);
 	}
 }
 
@@ -319,14 +321,43 @@ static void __not_in_flash_func(serve_mapper)(void) {
 	}
 }
 
+// The same, as an SMS
+static void __attribute__((noinline)) serve_mapper_sms(void) {
+	const uint8_t *slot[3];
+	uint32_t pins, addr, mask = map_mask;
+	for (int i = 0; i < 3; i++) slot[i] = (const uint8_t *)map_page[i] - i * PAGE;
+	while (1) {
+		pins = sms_next();
+		addr = pins & BUS_PIN_MASK;
+		if (!(pins & MEMR_PIN_MASK)) {
+			uint32_t d = addr < RAM_AT ? slot[addr >> 14][addr] : SMS_RAM[addr & SMS_RAM_MASK];
+			gpio_put_masked(DATA_PIN_MASK, d << 16);
+			SET_DATA_MODE_OUT;
+			while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
+			SET_DATA_MODE_IN;
+		} else if (!(pins & MEMW_PIN_MASK)) {
+			uint32_t v = (gpio_get_all() & DATA_PIN_MASK) >> 16;
+			if (addr >= RAM_AT) {
+				SMS_RAM[addr & SMS_RAM_MASK] = v;
+				if (addr >= 0xFFFD) {
+					uint32_t n = addr - 0xFFFD;
+					slot[n] = (const uint8_t *)map_page[v & mask] - n * PAGE;
+				}
+			}
+			while (!(gpio_get_all() & MEMW_PIN_MASK));
+		}
+	}
+}
+
 // Sega mapper with pages in the flash: serve_flash.S, which has the details.
 // What it shares with us: the slots, and what a write to $FFFD-$FFFF needs.
 struct { uintptr_t slot[4]; uint32_t mask; const uintptr_t *pages; } sf_ctx;
 extern void serve_flash_asm(void) __attribute__((noreturn));
+extern void serve_flash_sms_asm(void) __attribute__((noreturn));
 
 static void __not_in_flash_func(serve_mapper_flash)(void) {
 	for (int i = 0; i < 3; i++) sf_ctx.slot[i] = map_page[i];
-	sf_ctx.slot[3] = (uintptr_t)MAP_RAM | 2;
+	sf_ctx.slot[3] = (uintptr_t)(map_sms ? SMS_RAM : MAP_RAM) | 2;
 	sf_ctx.mask = map_mask;
 	sf_ctx.pages = map_page;
 	// core 1's own interpolators: lane 1 reads lane 0's accumulator
@@ -343,6 +374,7 @@ static void __not_in_flash_func(serve_mapper_flash)(void) {
 	interp1_hw->base[0] = 0xFFFFFFFFu;
 	interp1_hw->base[1] = 0;
 	busctrl_hw->priority = BUSCTRL_BUS_PRIORITY_PROC1_BITS;   // core 1 first at the flash
+	if (map_sms) serve_flash_sms_asm();
 	serve_flash_asm();
 }
 
@@ -354,9 +386,10 @@ static void __not_in_flash_func(core1_park)(void) {
 	go_loop();
 	c1_parked = 0;
 	c1_cmd = 0;
-	if (!map_mask && map_sms) serve_flat_sms();
-	else if (!map_mask) serve_flat();
+	if (map_sms) busctrl_hw->priority = BUSCTRL_BUS_PRIORITY_PROC1_BITS;
+	if (!map_mask) serve_flat();
 	else if (map_flash) serve_mapper_flash();
+	else if (map_sms) serve_mapper_sms();
 	else serve_mapper();
 }
 #pragma GCC pop_options
@@ -548,6 +581,11 @@ static int is_valid_file(char *filename) {
 	ext++;
 	return strcasecmp(ext, "BIN") == 0 || strcasecmp(ext, "ROM") == 0 || strcasecmp(ext, "SMS") == 0
 		|| strcasecmp(ext, "SG") == 0 || strcasecmp(ext, "SC") == 0;
+}
+
+static bool is_sms(const char *name) {
+	const char *ext = strrchr(name, '.');
+	return ext && !strcasecmp(ext, ".sms");
 }
 
 SVC_BSS static char errorBuf[40];
@@ -1187,18 +1225,23 @@ static void menu_task(void) {
 //                     Starting ROMs
 ////////////////////////////////////////////////////////////////////////////////////
 
+static void map_ram_clear(void) {
+	if (map_sms) memset(SMS_RAM, 0, SMS_RAM_MASK + 1);
+	else memset(MAP_RAM, 0, MAP_RAM_MASK + 1);
+}
+
 // ROM[] holds the first min(size, n_ram pages) of a mapper ROM in file order,
 // as on PiCOLECO-VR: set the pages up. Pages from n_ram up are described by
 // flash_tbl (see cart_launch).
 static void mapper_setup(uint32_t size, uint32_t n_ram, uintptr_t *flash_tbl) {
-	uint32_t pages = 4, have = (size + PAGE - 1) / PAGE;
+	uint32_t pages = map_sms ? 2 : 4, have = (size + PAGE - 1) / PAGE;
 	while (pages < have) pages <<= 1;
 	for (uint32_t i = 0; i < MAX_PAGES; i++) {
 		uint32_t p = i < have ? i : i % have;
 		if (p < n_ram) map_page[i] = (uintptr_t)(ROM + p * PAGE);
 		else map_page[i] = (uintptr_t)(flash_tbl + (p - n_ram) * 32) | 1;
 	}
-	memset(MAP_RAM, 0, MAP_RAM_MASK + 1);
+	map_ram_clear();
 	map_flash = n_ram < have;
 	map_mask = pages - 1;
 	rom_mapper = 1;
@@ -1207,6 +1250,7 @@ static void mapper_setup(uint32_t size, uint32_t n_ram, uintptr_t *flash_tbl) {
 // how many pages of a mapper ROM of this size are kept in RAM
 static uint32_t ram_pages(uint32_t size) {
 	uint32_t have = (size + PAGE - 1) / PAGE;
+	if (map_sms) return have < SMS_PAGES ? have : SMS_PAGES;
 	return have <= ROM_SIZE / PAGE ? have : ROM_SIZE / PAGE - 1;   // all fill ROM[]; with pages in flash, their tables need room
 }
 
@@ -1225,10 +1269,11 @@ int cart_usb_begin(void) {
 // 0 = ok, 1 = started but the console was not seen restarting
 int cart_usb_start(int size, int mapper) {
 	if (size > ROM_SIZE) return -3;
-	map_sms = mapper == 1 && size <= FLAT_SIZE;
+	if (mapper == 1 && size > SMS_PAGES * PAGE) { cart_goto_menu(); return -4; }
+	map_sms = mapper == 1;
 	if (map_sms) vcount_start();
 	romsize = size;
-	if (size > FLAT_SIZE) mapper_setup(size, ROM_SIZE / PAGE, 0);
+	if (size > FLAT_SIZE || map_sms) mapper_setup(size, ROM_SIZE / PAGE, 0);
 	else { map_mask = 0; rom_mapper = 0; }
 	cart_state = CART_GAME;
 	return cart_unpark() ? 0 : 1;
@@ -1238,7 +1283,7 @@ int cart_usb_start(int size, int mapper) {
 int cart_restart(void) {
 	if (cart_state == CART_GAME) {
 		cart_park();
-		if (rom_mapper) memset(MAP_RAM, 0, MAP_RAM_MASK + 1);
+		if (rom_mapper) map_ram_clear();
 		if (map_flash) {            // from flash: wait for the cache to settle again
 			big_hold();
 			return 0;
@@ -1309,7 +1354,9 @@ int cart_launch(const char *name) {
 	rc = -4;
 	if (size < 2 || size > ROM_MAX) goto closefile;
 	rc = -5;
-	if (size <= FLAT_SIZE) {
+	map_sms = is_sms(name);
+	if (map_sms) vcount_start();
+	if (size <= FLAT_SIZE && !map_sms) {
 		memset(ROM, 0, FLAT_SIZE);
 		if (f_read(&fil, ROM, size, &br) != FR_OK || br != size) goto closefile;
 		rom_mapper = 0;
