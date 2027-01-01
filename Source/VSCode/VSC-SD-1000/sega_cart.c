@@ -61,6 +61,7 @@
 #define MEMW_PIN_MASK   0x02000000L
 #define MREQ_PIN_MASK   0x04000000L
 #define CEROM2_PIN_MASK 0x08000000L
+#define IOR_PIN_MASK    0x20000000L
 #define ALL_GPIO_MASK   0x3FFFFFFFL
 #define BUS_PIN_MASK    0x0000FFFFL
 #define DATA_PIN_MASK   0x00FF0000L
@@ -241,6 +242,54 @@ static void __not_in_flash_func(serve_flat)(void) {
 	}
 }
 
+// The SMS V counter, port $7E, which the SC-3000 has no chip to answer. Lines are
+// timed from vc_base, the last frame interrupt: core 0 keeps that in
+// step (vcount_task) with the reads of the VDP status which core 1 sees go by.
+#define VC_LINES    262             // NTSC
+#define VC_HALVES   525             // half lines in the PICO9918's frame, which is VGA's
+#define VC_INT      193             // the frame interrupt comes as this line starts
+#define VC_SAMPLE   (1 << 4)        // which sample of the status to believe, counted from the end
+#define VC_JUMP     0xDA            // the counter goes from here back to $D5
+static volatile uint32_t __not_in_flash("cart") vc_base, vc_scale;     // us; lines per us, 16.16
+static volatile uint32_t __not_in_flash("cart") vc_flag_at, vc_flags;  // the last status read with the frame flag set
+static volatile uint32_t __not_in_flash("cart") vc_reads, vc_answer, map_sms;
+static uint8_t __attribute__((section(".data.vcount"))) vc_table[VC_LINES * 2];      // by lines since the interrupt. Two frames, in case core 0 is late
+
+// Flat, and the V counter as well
+static void __not_in_flash_func(serve_flat_sms)(void) {
+	uint32_t pins, addr;
+	while (1) {
+		while (((pins = gpio_get_all()) & (MREQ_PIN_MASK | IOR_PIN_MASK)) == (MREQ_PIN_MASK | IOR_PIN_MASK));
+		if (!(pins & MREQ_PIN_MASK)) {
+			addr = pins & BUS_PIN_MASK;
+			if (!(pins & MEMR_PIN_MASK)) {
+				gpio_put_masked(DATA_PIN_MASK, ROM[addr] << 16);
+				SET_DATA_MODE_OUT;
+				while (!(gpio_get_all() & (MEMR_PIN_MASK | MREQ_PIN_MASK)));
+				SET_DATA_MODE_IN;
+			} else if (!(pins & MEMW_PIN_MASK)) {
+				ROM[addr] = (gpio_get_all() & DATA_PIN_MASK) >> 16;
+				while (!(gpio_get_all() & MEMW_PIN_MASK));
+			}
+		} else if ((pins & 0xFF) == 0x7E) {
+			uint32_t line = ((timer_hw->timerawl - vc_base) * vc_scale) >> 16;
+			if (vc_answer && line < sizeof(vc_table)) {
+				gpio_put_masked(DATA_PIN_MASK, vc_table[line] << 16);
+				SET_DATA_MODE_OUT;
+				while (!(gpio_get_all() & IOR_PIN_MASK));
+				SET_DATA_MODE_IN;
+			} else while (!(gpio_get_all() & IOR_PIN_MASK));
+			vc_reads++;
+		} else if ((pins & 0xFF) == 0xBF) {
+			// bit 7 all through the read: the bus floats at first, and the VDP lets go
+			// of it up to 100 ns before we see the end, so take it from before that
+			uint32_t now = timer_hw->timerawl, seen = 0;
+			do { seen = (seen << 1) | ((pins >> 23) & 1); pins = gpio_get_all(); } while (!(pins & IOR_PIN_MASK));
+			if (seen & VC_SAMPLE) { vc_flag_at = now; vc_flags++; }
+		} else while (!(gpio_get_all() & IOR_PIN_MASK));
+	}
+}
+
 // Sega mapper, every page in RAM: slot = address of the 16k page it shows,
 // minus the slot's own base, so that a read is slot[addr >> 14][addr].
 static void __not_in_flash_func(serve_mapper)(void) {
@@ -299,17 +348,78 @@ static void __not_in_flash_func(serve_mapper_flash)(void) {
 
 // core 1's entry: park the console, and on c1_cmd = 2 restart it into ROM[].
 static void __not_in_flash_func(core1_park)(void) {
-	gpio_set_dir_in_masked(BUS_PIN_MASK | MEMR_PIN_MASK | MEMW_PIN_MASK | MREQ_PIN_MASK);
+	gpio_set_dir_in_masked(BUS_PIN_MASK | MEMR_PIN_MASK | MEMW_PIN_MASK | MREQ_PIN_MASK | IOR_PIN_MASK);
 	SET_DATA_MODE_IN;
 	park_loop();
 	go_loop();
 	c1_parked = 0;
 	c1_cmd = 0;
-	if (!map_mask) serve_flat();
+	if (!map_mask && map_sms) serve_flat_sms();
+	else if (!map_mask) serve_flat();
 	else if (map_flash) serve_mapper_flash();
 	else serve_mapper();
 }
 #pragma GCC pop_options
+
+#define VC_PERIOD   16683           // us in a frame, to start with
+#define VC_MEASURE  256             // frames over which it is measured
+#define VC_NEAR     500             // us from where it should be, for a frame flag to count
+#define VC_EARLY    16              // us that one early flag can move it
+#define VC_STRAYS   3               // this many in a row which are not, but agree with each other
+static uint32_t __attribute__((section(".data.vcount"))) vc_period, vc_seen, vc_first;
+static int32_t __attribute__((section(".data.vcount"))) vc_late;
+
+static void vcount_start(void) {
+	for (uint32_t i = 0; i < sizeof(vc_table); i++) {
+		uint32_t line = (VC_INT + i) % VC_LINES;
+		vc_table[i] = line > VC_JUMP ? line - 6 : line;
+	}
+	vc_period = VC_PERIOD;
+	vc_scale = (VC_HALVES << 15) / VC_PERIOD;
+	vc_first = vc_late = vc_reads = 0;
+	vc_base = timer_hw->timerawl;
+	vc_seen = vc_flags;
+	vc_answer = 1;
+}
+
+// A program sees the frame flag some time after the interrupt, never before: so an early
+// one moves vc_base most of the way there, a late one only nudges it. One a long way off
+// was read late, by a program which had interrupts off, unless the next ones agree: then
+// it's vc_base which is wrong.
+static void vcount_task(void) {
+	static uint32_t frames, strays;
+	if (timer_hw->timerawl - vc_base >= vc_period) { vc_base += vc_period; frames++; }
+	if (vc_flags == vc_seen) return;
+	vc_seen = vc_flags;
+	uint32_t at = vc_flag_at;
+	int32_t late = at - vc_base;
+	if (late > (int32_t)vc_period / 2) late -= vc_period;
+	int32_t moved = late - vc_late;
+	vc_late = late;
+	if (late < -VC_NEAR || late > VC_NEAR) {
+		if (moved < -VC_NEAR || moved > VC_NEAR) strays = 0;
+		if (++strays >= VC_STRAYS) { vc_base = at; vc_first = strays = 0; }
+		return;
+	}
+	strays = 0;
+	if (late < 0) vc_base += late > -VC_EARLY ? late : -VC_EARLY;
+	else if (late) vc_base += 1 + late / 32;
+	if (!vc_first) { vc_first = at; frames = 0; }
+	else if (frames >= VC_MEASURE) {
+		uint32_t n = (at - vc_first + VC_PERIOD / 2) / VC_PERIOD;
+		vc_period = (at - vc_first + n / 2) / n;
+		vc_scale = (VC_HALVES << 15) / vc_period;
+		vc_first = at;
+		frames = 0;
+	}
+}
+
+// (diagnostics) answer: does the cart drive $7E. pull: 1 = the data pins' pull-downs on, 2 = pull-ups
+void cart_vcount(int answer, int pull, uint32_t out[5]) {
+	if (answer >= 0) vc_answer = answer;
+	if (pull >= 0) for (int i = 16; i < 24; i++) gpio_set_pulls(i, pull == 2, pull == 1);
+	out[0] = vc_answer; out[1] = vc_reads; out[2] = vc_flags; out[3] = vc_period; out[4] = vc_late;
+}
 
 static void core1_stop(void) {
 	multicore_reset_core1();
@@ -981,6 +1091,7 @@ void cart_hw(int out[4]) { out[0] = vdp_kind; out[1] = vdp_ver; out[2] = page_le
 static void cart_start_menu(void) {
 	big_pending = false;
 	map_mask = 0;
+	map_sms = 0;
 	flash_fast(false);
 	if (svc_active) svc_leave();        // forget whatever the menu was looking at
 	svc_enter();
@@ -1105,6 +1216,7 @@ int cart_usb_begin(void) {
 	flash_fast(false);
 	svc_leave();
 	map_mask = 0;
+	map_sms = 0;
 	memset(ROM, 0, ROM_SIZE);
 	return 0;
 }
@@ -1112,8 +1224,9 @@ int cart_usb_begin(void) {
 // ROM[] now holds size bytes: start it.
 // 0 = ok, 1 = started but the console was not seen restarting
 int cart_usb_start(int size, int mapper) {
-	(void)mapper;
 	if (size > ROM_SIZE) return -3;
+	map_sms = mapper == 1 && size <= FLAT_SIZE;
+	if (map_sms) vcount_start();
 	romsize = size;
 	if (size > FLAT_SIZE) mapper_setup(size, ROM_SIZE / PAGE, 0);
 	else { map_mask = 0; rom_mapper = 0; }
@@ -1186,6 +1299,7 @@ int cart_launch(const char *name) {
 	flash_fast(false);
 	big_pending = false;
 	map_mask = 0;
+	map_sms = 0;
 	// only read access is needed, and that works from the flash copy of the FS map
 	svc_leave();
 	if (f_mount(&fs, "", 1) != FR_OK) goto fail;
@@ -1332,5 +1446,6 @@ void cart_task(void)
 	}
 
 	if (big_pending) big_wait();
+	if (map_sms) vcount_task();
 	if (cart_state == CART_MENU) menu_task();
 }

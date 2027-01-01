@@ -28,7 +28,7 @@ except ImportError:
     sys.exit("pyserial is required: pip install pyserial")
 
 VID, PID = 0xCAFE, 0x4003
-MAPPERS = {"auto": 0}
+MAPPERS = {"auto": 0, "sms": 1}
 
 
 def find_port():
@@ -106,7 +106,7 @@ def main():
     p = sub.add_parser("run", help="upload a ROM to RAM and start it")
     p.add_argument("file")
     p.add_argument("--mapper", choices=MAPPERS, default="auto",
-                   help="auto: up to 64k plain, bigger with the Sega mapper (as the menu does)")
+                   help="auto: up to 64k plain, bigger with the Sega mapper (as the menu does). sms: answer the V counter too, up to 64k")
     sub.add_parser("reset", help="restart the running game (or the menu)")
     sub.add_parser("menu", help="back to the menu")
     p = sub.add_parser("put", help="store a file on the cart")

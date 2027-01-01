@@ -44,6 +44,7 @@ int  cart_goto_menu(void);
 int  cart_launch(const char *name);
 void cart_fake_console(bool on);
 int cart_flashtest(uint32_t khz, uint32_t div, uint32_t dly, uint32_t passes, uint32_t *ref_out);
+void cart_vcount(int answer, int pull, uint32_t out[5]);
 void cart_parktest(uint32_t n1, uint32_t n2, uint32_t *got1, uint32_t *got2);
 unsigned cart_core1_stack_free(void);
 void cart_boot_stats(uint32_t out[4]);

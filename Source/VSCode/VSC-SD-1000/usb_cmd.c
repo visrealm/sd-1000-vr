@@ -337,6 +337,27 @@ static void execute(char *l)
     }
     out("OK\r\n");
   }
+  else if (!strcmp(c, "peek")) {      // peek <address> <bytes>, decimal: what the console sees in a flat ROM's 64k
+    char *a1 = word(&l), *a2 = word(&l);
+    unsigned at = num(a1), n = num(a2);
+    if (!a2 || at + n > 65536) { out("ERR usage: peek <address> <bytes>\r\n"); done(); return; }
+    while (n) {
+      char hex[65]; unsigned k = 0;
+      for (; k < 32 && n; k++, n--, at++) {
+        hex[k * 2] = "0123456789abcdef"[ROM[at] >> 4]; hex[k * 2 + 1] = "0123456789abcdef"[ROM[at] & 15];
+      }
+      hex[k * 2] = 0;
+      out("hex="); out(hex); out("\r\n");
+    }
+    out("OK\r\n");
+  }
+  else if (!strcmp(c, "vcount")) {    // vcount [<answer 0/1> [<pull 0 none, 1 down, 2 up>]]
+    char *a1 = word(&l), *a2 = word(&l);
+    uint32_t v[5];
+    cart_vcount(a1 ? (int)num(a1) : -1, a2 ? (int)num(a2) : -1, v);
+    kv("answer", v[0]); kv("reads", v[1]); kv("flags", v[2]); kv("period", v[3]); kv("late", v[4]);
+    out("OK\r\n");
+  }
   else if (!strcmp(c, "flashtest")) {
     // flashtest <sys clock kHz> <divider> <rx sample delay> <passes>
     char *a1 = word(&l), *a2 = word(&l), *a3 = word(&l), *a4 = word(&l);
