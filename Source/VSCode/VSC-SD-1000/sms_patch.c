@@ -1,0 +1,58 @@
+#include "sms_patch.h"
+
+// The SC-3000 reads its joysticks on row 7 of the keyboard, and port C of its 8255
+// selects the row: $DE, and $F2 too. SMS games are started with row 7 selected, but
+// - many look for the SMS's FM sound chip at $F2, and leave another row selected
+// - early ones look for the 8255, and not all of them read its keyboard properly.
+// Those writes become NOPs, so that the games find neither and read the joysticks as
+// on an SMS. Games that go on to scan the keyboard regardless still can.
+
+#define LD_A_N      0x3E
+#define XOR_A       0xAF
+#define INC_A       0x3C
+#define AND_N       0xE6
+#define XOR_N       0xEE
+#define LD_NN_A     0x32        // LD A,(nn) is this + 8
+#define OUT_N       0xD3
+#define IN_N        0xDB
+#define PPI_ROW     0xDE
+#define PPI_CONTROL 0xDF
+#define PPI_SETUP   0x92
+#define FM_DETECT   0xF2
+#define SETUP_REACH 24          // the setup writes the row this soon after the control port
+
+// is the OUT at p[i] preceded by something that sets A?
+static int sets_a(const uint8_t *p, uint32_t i) {
+	if (i >= 1 && (p[i - 1] == XOR_A || p[i - 1] == INC_A)) return 1;
+	if (i >= 2 && (p[i - 2] == LD_A_N || p[i - 2] == AND_N || p[i - 2] == XOR_N)) return 1;
+	return i >= 3 && (p[i - 3] & ~8) == LD_NN_A && p[i - 1] >= 0xC0 && p[i - 1] < 0xE0;     // to or from the RAM
+}
+
+// is the OUT at p[i] followed by an IN from the same port?
+static int reads_back(const uint8_t *p, uint32_t i, uint32_t n) {
+	return i + 3 < n && p[i + 2] == IN_N && p[i + 3] == p[i + 1];
+}
+
+int sms_patch(uint8_t *p, uint32_t n) {
+	int done = 0;
+	uint32_t setup_end = 0;
+	for (uint32_t i = 0; i + 1 < n; i++) {
+		int hit = 0;
+		if (p[i] != OUT_N) continue;
+		switch (p[i + 1]) {
+		case PPI_CONTROL:
+			hit = i >= 2 && p[i - 2] == LD_A_N && p[i - 1] == PPI_SETUP;
+			if (hit) setup_end = i + SETUP_REACH;
+			break;
+		case PPI_ROW:       // in the setup, or to see if it reads back
+			hit = i < setup_end || reads_back(p, i, n);
+			break;
+		case FM_DETECT:
+			hit = reads_back(p, i, n) || sets_a(p, i)
+			   || (i >= 2 && !p[i - 1] && !p[i - 2] && sets_a(p, i - 2));       // past two NOPs: a write already taken out
+			break;
+		}
+		if (hit) { p[i] = p[i + 1] = 0; done++; }
+	}
+	return done;
+}

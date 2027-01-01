@@ -47,6 +47,7 @@
 #include "ff.h"
 #include "fatfs_disk.h"
 #include "flash_fs.h"
+#include "sms_patch.h"
 #include "cart.h"
 
 // Pico pin usage: GPIO0-15 = A0-A15, GPIO16-23 = D0-D7
@@ -197,6 +198,8 @@ static uint8_t __not_in_flash("cart") park_seq[] = {
 	0xDB, 0xBF,                 // IN A,($BF): VDP status, resets its control latch
 	0x3E, 0x80, 0xD3, 0xBF,     // R1 = $80: 16k, blank, no interrupt
 	0x3E, 0x81, 0xD3, 0xBF,
+	0x3E, 0x92, 0xD3, 0xDF,     // the SC-3000's 8255 reads the joysticks, not the keyboard
+	0x3E, 0x07, 0xD3, 0xDE,
 };
 
 // Park: every read gets DI. A Z80 in HALT re-reads one address and ignores
@@ -1271,7 +1274,7 @@ int cart_usb_start(int size, int mapper) {
 	if (size > ROM_SIZE) return -3;
 	if (mapper == 1 && size > SMS_PAGES * PAGE) { cart_goto_menu(); return -4; }
 	map_sms = mapper == 1;
-	if (map_sms) vcount_start();
+	if (map_sms) { vcount_start(); sms_patch(ROM, size); }
 	romsize = size;
 	if (size > FLAT_SIZE || map_sms) mapper_setup(size, ROM_SIZE / PAGE, 0);
 	else { map_mask = 0; rom_mapper = 0; }
@@ -1366,6 +1369,8 @@ int cart_launch(const char *name) {
 		uintptr_t *tbl = (uintptr_t *)(ROM + ROM_SIZE - (have - n_ram) * 32 * sizeof(uintptr_t));
 		memset(ROM, 0, ROM_SIZE);
 		if (f_read(&fil, ROM, in_ram, &br) != FR_OK || br != in_ram) goto closefile;
+		uint8_t *spare = SMS_RAM + SMS_RAM_MASK + 1;            // up to tbl: for patched copies of sectors
+		if (map_sms) sms_patch(ROM, in_ram);
 		for (uint32_t off = n_ram * PAGE; off < have * PAGE; off += 512) {
 			const uint8_t *at = ROM;                            // past the end of the file
 			unsigned char b;
@@ -1373,7 +1378,13 @@ int cart_launch(const char *name) {
 				if (f_lseek(&fil, off) != FR_OK || f_read(&fil, &b, 1, &br) != FR_OK || br != 1) goto closefile;
 				at = flash_fs_sector_xip(fil.sect);
 				if (!at) goto closefile;
-				at += XIP_NOCACHE_NOALLOC_BASE - XIP_BASE;      // read past the XIP cache
+				bool patched = false;
+				if (map_sms && spare + 512 <= (uint8_t *)tbl) {
+					memcpy(spare, at, 512);
+					patched = sms_patch(spare, 512);
+				}
+				if (patched) { at = spare; spare += 512; }
+				else at += XIP_NOCACHE_NOALLOC_BASE - XIP_BASE; // read past the XIP cache
 			}
 			tbl[(off - n_ram * PAGE) >> 9] = (uintptr_t)at;
 		}

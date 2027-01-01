@@ -136,6 +136,10 @@ needs Mode 4, which a TMS9918A or F18A does not have. ROMs up to 176K run from t
 bigger ones are as described above. RAM in the cartridge, for saved games, is not supported, and the
 V counter is an NTSC one.
 
+Many of these games disturb the SC-3000's keyboard port, looking for a sound chip or the keyboard
+itself, and then can't read the joysticks. The cart takes those writes out as it loads a game. The
+file on the cart is not changed.
+
 ## From the PC
 
 `tools/sd1000.py` talks to the cart over its serial port. It needs Python 3 and
