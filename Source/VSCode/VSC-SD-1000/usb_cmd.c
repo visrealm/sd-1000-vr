@@ -174,7 +174,7 @@ static void cmd_info(void)
   kv("error", i.error);
   kv("sgm", cart_sgm());
   kv("menu_opts", cart_menu_opts());
-  { int hw[4]; cart_hw(hw); kv("vdp", hw[0]); kv("vdp_version", hw[1]); kv("menu_rows", hw[2]); kv("free_kb", hw[3]); }
+  { int hw[5]; cart_hw(hw); kv("vdp", hw[0]); kv("vdp_version", hw[1]); kv("menu_rows", hw[2]); kv("free_kb", hw[3]); kv("vdp_sms", hw[4]); }
   kv("stack_free", stack_free());
   kv("core1_stack_free", cart_core1_stack_free());
   kv("usb_restarts", usb_restarts());

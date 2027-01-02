@@ -694,9 +694,10 @@ static int read_directory(char *dirpath) {
    +96 message, 31
    +127 entry the menu should start on
    +$A80 directory summary as text ("12 items, 14.9M free"), 32
-   +$AA0 settings from SD1000.CFG, +$AA4 12 bytes: keys 0-9, *, # that start a ROM
+   +$AA0 settings from SD1000.CFG, +$AA4 12 bytes: keys 0-9, *, # that start a ROM (+4: a .sms)
+   +$AB0 what this VDP lacks for .sms files, 39 characters (empty: nothing)
    +128 up to 40 entries of 64 bytes:
-        +0  flags: 1 directory, 2 cannot be run (too big)
+        +0  flags: 1 directory, 2 cannot be run (too big), 4 a .sms
         +1  size as text, 6 characters, right aligned
         +7  type as text, 8 characters
         +16 name, 48 characters, zero padded
@@ -717,6 +718,14 @@ static int page_len = 20;       // entries per page: the menu says how many it s
 #define OPT_NOBIG 32      // no ROMs over 192k (those are partly served from flash)
 static uint8_t menu_opts;
 static uint8_t vdp_kind, vdp_ver;     // as the menu reports them: 1 TMS9928A, 2 F18A, 3 PICO9918; its firmware version
+// Can the VDP show SMS games? As the menu reports it: 0 yes, or what would it take
+static uint8_t vdp_sms;
+static const char *const sms_needs[] = {
+	"",
+	"Set the PICO9918's base VDP to SMS",
+	"Needs PICO9918 v2.0+ firmware with SMS",
+	"Needs a PICO9918 with SMS as base VDP",
+};
 static int lastpos;
 
 static const char *menu_msg;        // error to show with the next answer
@@ -792,6 +801,10 @@ static void filelist(DIR_ENTRY* en, int da, int a)
 			}
 			else if (e->size <= 48 * 1024) type = "ROM";
 			else type = "Mapper";
+			if (is_sms(e->filename)) {
+				if (!d[0]) type = "SMS";
+				d[0] |= 4;
+			}
 		}
 		put_field(d + 7, type, 8);
 		if (!e->isDir && (menu_opts & OPT_NOEXT)) {     // the name without .sg / .sc / .rom / .bin
@@ -829,8 +842,8 @@ static void render_list(int n) {
 			memcpy(ch + 55, e + 1, 6);
 			for (int k = 0; k < 8; k++) ch[65 + k] = e[7 + k] ? e[7 + k] : ' ';
 			if (e[0] & 1) { colour = 0xB4; ch[1] = 13; ch[2] = 14; }  // directory: light yellow, with a folder beside it
-			if (e[0] & 2) colour = 0x54;                // cannot run: light blue
-			e[0] &= 3; e[15] = 0;
+			if ((e[0] & 2) || ((e[0] & 4) && vdp_sms)) colour = 0x54;     // cannot run: light blue
+			e[0] &= 7; e[15] = 0;
 		} else if (n == 0 && i == 1)
 			memcpy(ch + 3, "(no ROMs here)", 14);
 		ch[0] = 2;                                      // window border
@@ -961,6 +974,10 @@ static void render_detail(int numfile) {
 	if (numfile < 0 || numfile >= num_dir_entries) return;
 	strcpy(txt, "Name:   "); text_add(txt, e->long_filename);
 	detail_row(0, txt);
+	if (!e->isDir && is_sms(e->filename) && vdp_sms) {
+		strcpy(txt, "Note:   "); text_add(txt, sms_needs[vdp_sms]);
+		detail_row(2, txt);
+	}
 	if (e->isDir) {
 		if (!strcmp(e->filename, "..")) { detail_row(1, "Back to the folder above"); return; }
 		uint32_t bytes = 0; unsigned roms = 0;
@@ -986,7 +1003,7 @@ static void render_detail(int numfile) {
 			f_close(&probe_fil);
 			strcpy(txt, "Size:   "); text_num(txt, e->size); text_add(txt, " bytes     Type: ");
 			text_add(txt, e->size > ROM_SIZE ? (big_ok(e->size) ? "Mapper, partly from flash" : "too big (192K max)") :
-			              e->size <= 48 * 1024 ? "ROM" : "Sega mapper");
+			              is_sms(e->filename) ? "Master System" : e->size <= 48 * 1024 ? "ROM" : "Sega mapper");
 			if (ok) {
 				char *p = txt + strlen(txt);
 				crc = ~crc;
@@ -1014,7 +1031,7 @@ static void menu_done(void) {
 	if (pages < 1) pages = 1;
 	if (cfg_stale) menu_config();
 	ROM[INFO + 0xAA0] = menu_opts;
-	for (int k = 0; k < 12; k++) ROM[INFO + 0xAA4 + k] = (key_mask >> k) & 1;     // keys that start a ROM
+	for (int k = 0; k < 12; k++) ROM[INFO + 0xAA4 + k] = (key_mask >> k) & 1 ? (is_sms(key_path[k]) ? 5 : 1) : 0;     // keys that start a ROM
 	b[2] = 2;
 	b[4] = menu_msg ? 1 : 0;
 	b[6] =  fileda / page_len;
@@ -1131,7 +1148,7 @@ static void menu_image(void) {
 	romsize = 0;
 }
 
-void cart_hw(int out[4]) { out[0] = vdp_kind; out[1] = vdp_ver; out[2] = page_len; out[3] = free_kb; }
+void cart_hw(int out[5]) { out[0] = vdp_kind; out[1] = vdp_ver; out[2] = page_len; out[3] = free_kb; out[4] = vdp_sms; }
 
 // (console parked) put the menu in, fill in the first directory page and start it
 static void cart_start_menu(void) {
@@ -1180,7 +1197,7 @@ static void menu_task(void) {
 	ROM[MENU_CMD] = 0;
 	switch (cmd) {
 	case MENU_CMD_HELLO:  // the menu was restarted (console reset button): same place
-		vdp_kind = 0; vdp_ver = 0;
+		vdp_kind = 0; vdp_ver = 0; vdp_sms = 0;
 		cfg_stale = true;
 		menu_list(1);
 		break;
@@ -1196,6 +1213,12 @@ static void menu_task(void) {
 			return;
 		}
 		if (cmd >= 0x50 && cmd <= 0x52) { vdp_kind = cmd - 0x4F; ROM[INFO + 3]++; return; }   // which VDP
+		if (cmd >= 0x70 && cmd < 0x74) {            // what it makes of SMS games
+			vdp_sms = cmd - 0x70;
+			put_field(&ROM[INFO + 0xAB0], sms_needs[vdp_sms], 40);
+			ROM[INFO + 3]++;
+			return;
+		}
 		if (cmd >= 0x80) { vdp_ver = cmd & 0x7F; ROM[INFO + 3]++; return; }                   // PICO9918 firmware
 		if (cmd <= 0x20 || cmd > 0x20 + PAGE_MAX) return;
 		page_len = cmd - 0x20;      // the menu's page size

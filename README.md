@@ -136,6 +136,9 @@ needs Mode 4, which a TMS9918A or F18A does not have. A PICO9918 has it from fir
 pre-release as this is written), with the Master System chosen as its base VDP. Games that lean on
 interrupts, such as OutRun, run slowly if it lacks the `/INT` fix of v1.3.2, as v2.0.0 alpha 3 does.
 
+The menu checks for that: with any other VDP, older firmware or another base VDP, `.sms` files are dimmed,
+and starting one says what is missing. It can be run anyway, as a few games use only TMS9918A modes.
+
 ROMs up to 176K run from the Pico's memory. In bigger ones only 11 pages fit there, and only those can
 run code, as described above. For these games the cart looks through the ROM as it loads it, and keeps
 the pages which look like code in memory, wherever they are. In an emulator that found the right ones

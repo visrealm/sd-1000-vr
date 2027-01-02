@@ -48,7 +48,7 @@ void cart_vcount(int answer, int pull, uint32_t out[5]);
 void cart_parktest(uint32_t n1, uint32_t n2, uint32_t *got1, uint32_t *got2);
 unsigned cart_core1_stack_free(void);
 void cart_boot_stats(uint32_t out[4]);
-void cart_hw(int out[4]);            // VDP kind (0 unknown, 1 TMS9928A, 2 F18A, 3 PICO9918), its version, menu rows, free KB
+void cart_hw(int out[5]);            // VDP kind (0 unknown, 1 TMS9928A, 2 F18A, 3 PICO9918), its version, menu rows, free KB, what SMS games lack (0 nothing)
 int cart_menu_opts(void);             // PICOLECO.CFG: 1 = no 80 columns, 2 = no 48 rows
 int cart_sgm(void);                  // 1 once the menu has reported a Super Game Module
 bool usb_connected(void);

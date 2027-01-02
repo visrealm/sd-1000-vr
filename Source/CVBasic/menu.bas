@@ -29,6 +29,7 @@
 	CONST #INFO_OPTS = $AAA0	' from SD1000.CFG: 1 = no 80 columns, 2 = no 48 rows, 4 = no title
 	CONST #INFO_KEYS = $AAA4	' 12 bytes: number key 0-9 has a ROM to start (10, 11 unused)
 	CONST #INFO_SUM  = $AA80	' "12 items, 14.9M free", 32 characters
+	CONST #INFO_SMS  = $AAB0	' what .sms files need that this VDP is not, zero terminated
 	CONST #ENTRIES   = $A080	' up to 40 entries of ENT_LEN bytes
 	CONST ENT_LEN    = 64		' flags, size text (6), type text (8), ..., name at +16 (48)
 	CONST ENT_SIZE   = 1
@@ -45,6 +46,7 @@
 	CONST CMD_DETAIL = 7		' describe the selection (48 rows only)
 	CONST CMD_KEY = $60		' + key: start the ROM SD1000.CFG gives it
 	CONST CMD_VDP = $50		' + VDP_TMS / VDP_F18A / VDP_PICO: which VDP this is
+	CONST CMD_SMS = $70		' + SMS_*: can it show Master System games
 	CONST CMD_VDPVER = $80		' + PICO9918 firmware version
 	CONST CMD_PAGELEN = $20	' + entries wanted per page
 	CONST #SELECT    = $B001
@@ -52,6 +54,24 @@
 	CONST VDP_TMS    = 0
 	CONST VDP_F18A   = 1
 	CONST VDP_PICO   = 2
+
+	' Master System games: the VDP is one, or why not
+	CONST SMS_OK     = 0
+	CONST SMS_BASE   = 1		' a PICO9918 which could be, but its base VDP is another
+	CONST SMS_OLD    = 2		' a PICO9918 whose firmware does not have it
+	CONST SMS_NONE   = 3		' not a PICO9918
+
+	' flags of an entry, and of a number key's ROM
+	CONST ENT_DIR    = 1
+	CONST ENT_BIG    = 2
+	CONST ENT_SMS    = 4
+
+	' the PICO9918's configuration, read through status register 12
+	CONST CONF_VERSION = 2		' major, minor nibbles
+	CONST CONF_BASE  = 15		' the base VDP...
+	CONST BASE_SMS   = 3		' ...a Master System's
+	CONST CONF_CAPS  = 205		' what the firmware has, from v2.0 ($FF = not written)
+	CONST CAP_SMS    = 4
 
 	CONST #NAMETAB   = $0800	' text mode name table (clear of CVBasic's sprite table)
 	CONST #ATTRTAB   = $2000	' 80 column per-character colours
@@ -111,7 +131,7 @@
 		WAIT
 	NEXT #t
 	have_fw = (PEEK(#INFO) = "P" AND PEEK(#INFO + 1) = "C")
-	opts = 0 : hot = 0
+	opts = 0 : hot = 0 : asking = 0
 	IF have_fw THEN opts = PEEK(#INFO_OPTS)
 
 	IF (opts AND 4) = 0 THEN	' title=off skips all of this
@@ -149,10 +169,14 @@
 	'
 	cmd = CMD_VDP + vdp_type : GOSUB do_cmd	' for the PC to show
 	IF pico_ver THEN cmd = CMD_VDPVER + (pico_ver AND $7F) : GOSUB do_cmd
+	cmd = CMD_SMS + sms : GOSUB do_cmd
 	' a key that SD1000.CFG gives a ROM: start it (held down at power on
-	' works too)
+	' works too), unless it needs the warning, which comes once there is a screen
 	IF hot = 0 THEN GOSUB check_hot
-	IF hot THEN GOSUB vdp_relock : cmd = CMD_KEY + hot - 1 : GOSUB do_cmd : hot = 0
+	IF hot THEN
+		GOSUB hot_flags
+		IF (flags AND ENT_SMS) = 0 OR sms = SMS_OK THEN GOSUB vdp_relock : cmd = CMD_KEY + hot - 1 : GOSUB do_cmd : hot = 0
+	END IF
 	' SD1000.CFG can also ask for less than the VDP can do
 	c = opts
 	IF c AND 2 THEN rows48 = 0
@@ -164,6 +188,7 @@
 	GOSUB draw_frame
 	GOSUB draw_page
 	VDP(1) = $F0			' text mode, display on
+	IF hot THEN GOSUB run_hot
 
 main_loop:
 	GOSUB wait_key
@@ -176,9 +201,7 @@ main_loop:
 	ELSEIF key = 4 THEN	' right
 		cmd = CMD_NEXT : GOSUB do_cmd : sel = 0 : GOSUB draw_page
 	ELSEIF key = 8 THEN	' a key with a ROM of its own
-		GOSUB vdp_relock
-		cmd = CMD_KEY + hot - 1 : GOSUB do_cmd : hot = 0
-		GOSUB menu_back
+		GOSUB run_hot
 	ELSEIF key = 7 THEN	' the PC changed the files: show the new list
 		IF sel >= PEEK(#INFO_N) THEN sel = 0
 		GOSUB draw_page
@@ -193,7 +216,10 @@ main_loop:
 	' ------------------------------------------------------------------
 run_entry:	PROCEDURE
 	#ent = #ENTRIES + sel * ENT_LEN
-	isdir = PEEK(#ent) AND 1	' (read now: opening a folder replaces the entries)
+	flags = PEEK(#ent)		' (read now: opening a folder replaces the entries)
+	isdir = flags AND ENT_DIR
+	GOSUB sms_check
+	IF go = 0 THEN RETURN
 	IF isdir = 0 THEN
 		c = 32 : GOSUB line_fill
 		col = 1 : #src = VARPTR msg_loading(0) : GOSUB line_str
@@ -213,6 +239,41 @@ run_entry:	PROCEDURE
 	END IF
 	sel = 0
 	GOSUB draw_page
+	END
+
+	' the same for the ROM of a number key
+run_hot:	PROCEDURE
+	GOSUB hot_flags
+	GOSUB sms_check
+	IF go THEN
+		GOSUB vdp_relock
+		cmd = CMD_KEY + hot - 1 : GOSUB do_cmd
+		GOSUB menu_back
+	END IF
+	hot = 0
+	END
+
+hot_flags:	PROCEDURE
+	flags = PEEK(#INFO_KEYS + hot - 1)
+	END
+
+	' go = 0 if flags are a Master System game's, this VDP can't show it, and
+	' the answer to that is not to run it anyway
+sms_check:	PROCEDURE
+	go = 1
+	IF (flags AND ENT_SMS) = 0 OR sms = SMS_OK THEN RETURN
+	c = 32 : GOSUB line_fill
+	col = 1 : #src = #INFO_SMS : GOSUB line_str
+	row = rows - 2 : attr = ATTR_ERR : inv = 128 : GOSUB line_out
+	c = 32 : GOSUB line_fill
+	col = 1 : #src = VARPTR foot_sms(0) : GOSUB line_str
+	row = rows - 1 : attr = ATTR_BAR : inv = 128 : GOSUB line_out
+	asking = 1 : GOSUB wait_key : asking = 0
+	IF key <> 5 AND key <> 6 THEN
+		go = 0
+		IF sel >= PEEK(#INFO_N) THEN sel = 0	' (the PC may have changed the list)
+		GOSUB draw_page
+	END IF
 	END
 
 	' issue command cmd and wait for the firmware to finish it
@@ -267,7 +328,7 @@ wait_key:	PROCEDURE
 		IF PEEK(#INFO_USB) <> usb_shown THEN GOSUB draw_usb
 		' the firmware lists the directory again when the PC changes it
 		IF key = 0 AND PEEK(#INFO_SEQ) <> seen_seq THEN key = 7
-		IF key = 0 THEN
+		IF key = 0 AND asking = 0 THEN	' (a number key is no answer, and may be what is being asked about)
 			GOSUB check_hot
 			IF hot THEN key = 8
 		END IF
@@ -398,12 +459,15 @@ draw_entry:	PROCEDURE
 	col = size_x : #src = #ent + ENT_SIZE : n = 6 : GOSUB line_mem
 	IF type_x THEN col = type_x : #src = #ent + ENT_TYPE : n = 8 : GOSUB line_mem
 	attr = ATTR_TEXT
-	IF flags AND 1 THEN attr = ATTR_DIR : lin(1) = BOX_FOLDER : lin(2) = BOX_FOLDER + 1
-	IF flags AND 2 THEN attr = ATTR_DIM	' too big
+	IF flags AND ENT_DIR THEN attr = ATTR_DIR : lin(1) = BOX_FOLDER : lin(2) = BOX_FOLDER + 1
+	IF flags AND ENT_BIG THEN attr = ATTR_DIM
+	IF sms THEN
+		IF flags AND ENT_SMS THEN attr = ATTR_DIM
+	END IF
 	icon = 0
 	IF hl THEN
 		attr = ATTR_SEL
-		IF flags AND 1 THEN icon = ATTR_SELDIR	' the folder keeps its colour under the bar
+		IF flags AND ENT_DIR THEN icon = ATTR_SELDIR	' the folder keeps its colour under the bar
 	END IF
 	inv = hl
 	GOSUB entry_bar
@@ -599,25 +663,58 @@ vdp_detect:	PROCEDURE
 	VDP(15) = 1			' status register 1: identity
 	c = USR RDVST			' (on a real 9918 this read clears the flags that could fake it)
 	c = USR RDVST
-	vdp_type = VDP_TMS : pico_ver = 0 : rows48 = 0
+	vdp_type = VDP_TMS : pico_ver = 0 : rows48 = 0 : sms = SMS_NONE
 	IF (c AND $E8) = $E8 THEN
 		vdp_type = VDP_PICO
 	ELSEIF (c AND $E0) = $E0 THEN
 		vdp_type = VDP_F18A
 	END IF
 	IF vdp_type = VDP_PICO THEN
-		VDP(15) = 12		' its firmware version: major, minor nibbles
-		VDP(58) = 2
-		pico_ver = USR RDVST
+		GOSUB pico_config
+		pico_ver = c
 		rows48 = (pico_ver >= $11)	' twice the rows came with 1.1
 		VDP(15) = 0
 		VDP(50) = $C0		' reset all registers and, with bit 6, the palette (this locks it again)
 		FOR #t = 0 TO 4000 : NEXT #t
 		VDP(57) = $1C
 		VDP(57) = $1C
+	ELSEIF vdp_type = VDP_TMS THEN
+		' a PICO9918 set to block F18A mode passes for a TMS9918A, unless asked
+		' with a key. It stays one here, but it can still be a Master System's
+		VDP(57) = $99
+		VDP(57) = $1C
+		VDP(57) = $1C
+		VDP(15) = 1
+		c = USR RDVST
+		c = USR RDVST
+		IF (c AND $E8) = $E8 THEN GOSUB pico_config
+		VDP(15) = 0
+		VDP(57) = $00
+		VDP(1) = $82
 	END IF
 	VDP(15) = 0			' back to status register 0 (register 7 on a 9918)
 	c = USR RDVST
+	END
+
+	' (an unlocked PICO9918) c = its firmware version, and sms
+pico_config:	PROCEDURE
+	VDP(15) = 12
+	VDP(58) = CONF_VERSION
+	v = USR RDVST
+	sms = SMS_OLD
+	IF v >= $20 THEN		' (older firmware can show what a later one left there)
+		VDP(58) = CONF_CAPS
+		c = USR RDVST
+		IF c <> $FF THEN
+			IF c AND CAP_SMS THEN
+				sms = SMS_BASE
+				VDP(58) = CONF_BASE
+				c = USR RDVST
+				IF c = BASE_SMS THEN sms = SMS_OK
+			END IF
+		END IF
+	END IF
+	c = v
 	END
 
 title_center:	PROCEDURE
@@ -665,6 +762,7 @@ msg_empty:	DATA BYTE "(no ROMs here)",0
 msg_nofw:	DATA BYTE "No answer from the cartridge",0
 msg_page:	DATA BYTE "Page ",0
 foot_80:	DATA BYTE "<Up/Down=Select>  <Left/Right=Page>  <Button=Run/Open>",0
+foot_sms:	DATA BYTE "<Button=Run anyway>  <Up/Down=Back>",0
 foot_40:	DATA BYTE "<L/R=Page>  <Button=Run/Open>",0
 vdp_pico:	DATA BYTE "PICO9918",0
 vdp_f18a:	DATA BYTE "F18A",0
