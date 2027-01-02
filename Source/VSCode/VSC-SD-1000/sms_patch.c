@@ -6,11 +6,16 @@
 // - early ones look for the 8255, and not all of them read its keyboard properly.
 // Those writes become NOPs, so that the games find neither and read the joysticks as
 // on an SMS. Games that go on to scan the keyboard regardless still can.
+//
+// The SC-3000's sound chip takes writes to any port up to $7F, and its VDP those to
+// $20-$3F. SMS games write to $3E and $3F, its memory and I/O control: that makes a noise
+// until their sound starts. Those go too: there is nothing for them to control.
 
 #define LD_A_N      0x3E
 #define XOR_A       0xAF
 #define INC_A       0x3C
 #define AND_N       0xE6
+#define OR_N        0xF6
 #define XOR_N       0xEE
 #define LD_NN_A     0x32        // LD A,(nn) is this + 8
 #define OUT_N       0xD3
@@ -19,12 +24,14 @@
 #define PPI_CONTROL 0xDF
 #define PPI_SETUP   0x92
 #define FM_DETECT   0xF2
+#define SMS_MEMORY  0x3E
+#define SMS_IO      0x3F
 #define SETUP_REACH 24          // the setup writes the row this soon after the control port
 
 // is the OUT at p[i] preceded by something that sets A?
 static int sets_a(const uint8_t *p, uint32_t i) {
 	if (i >= 1 && (p[i - 1] == XOR_A || p[i - 1] == INC_A)) return 1;
-	if (i >= 2 && (p[i - 2] == LD_A_N || p[i - 2] == AND_N || p[i - 2] == XOR_N)) return 1;
+	if (i >= 2 && (p[i - 2] == LD_A_N || p[i - 2] == AND_N || p[i - 2] == OR_N || p[i - 2] == XOR_N)) return 1;
 	return i >= 3 && (p[i - 3] & ~8) == LD_NN_A && p[i - 1] >= 0xC0 && p[i - 1] < 0xE0;     // to or from the RAM
 }
 
@@ -46,6 +53,10 @@ int sms_patch(uint8_t *p, uint32_t n) {
 			break;
 		case PPI_ROW:       // in the setup, or to see if it reads back
 			hit = i < setup_end || reads_back(p, i, n);
+			break;
+		case SMS_MEMORY:
+		case SMS_IO:
+			hit = sets_a(p, i);
 			break;
 		case FM_DETECT:
 			hit = reads_back(p, i, n) || sets_a(p, i)

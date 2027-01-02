@@ -141,8 +141,9 @@ from a page above the first 11 will crash. RAM in the cartridge, for saved games
 and the V counter is an NTSC one.
 
 Many of these games disturb the SC-3000's keyboard port, looking for a sound chip or the keyboard
-itself, and then can't read the joysticks. The cart takes those writes out as it loads a game. The
-file on the cart is not changed.
+itself, and then can't read the joysticks. Many also set up Master System ports which the SC-3000's
+sound chip answers, and make a noise before the title screen. The cart takes those writes out as it
+loads a game. The file on the cart is not changed.
 
 ## From the PC
 
