@@ -1,7 +1,8 @@
 # SD-1000-VR
 
 A Sega SC-3000 / SG-1000 flash multicart on a Raspberry Pi Pico clone, with a new menu, a USB link to
-the PC that works while the cart is in a running console, and Sega mapper ROMs of up to 1M.
+the PC that works while the cart is in a running console, and Sega mapper ROMs of up to 1M. With a
+[PICO9918](https://github.com/visrealm/pico9918) as the VDP, it runs Master System games too.
 
 SD-1000-VR is a fork of [SD-1000](https://github.com/aotta/SD-1000) by Andrea Ottaviani (aotta). It
 replaces the firmware and the menu only, and brings over the firmware and menu of its sister project
@@ -34,9 +35,13 @@ The cart (photo from the original project)
   changes the files. 80x48 text on a PICO9918, 80x24 on an F18A, 40x24 on a TMS9918A/9928A.
 * **Sega mapper ROMs**: up to 192K straight from the Pico's memory, and up to 1M partly from flash
   (see below).
+* **Master System games** (`.sms`), on a console with a PICO9918 set to be a Master System's VDP. The
+  cart has the RAM, the mapper and the V counter they need, and the menu says what is missing if the VDP
+  can't show them. See [Master System ROMs](#master-system-roms).
 * **Settings** in a text file on the cart, including keys that start a ROM directly.
 * **PICO9918 aware**: the menu resets a PICO9918 to its configured state, and locks it again before a
-  game starts, so every game sees the VDP as the PICO9918 is configured (a V9938 base included).
+  game starts, so every game sees the VDP as the PICO9918 is configured (a V9938 or Master System base
+  included).
 
 ## Hardware
 
@@ -88,15 +93,15 @@ In the menu:
 | A key given a ROM in `SD1000.CFG` | start that ROM |
 
 `..` at the top of a folder goes back up. With 80 columns the list shows the size and the type of each
-ROM. Entries are dimmed when they cannot run, such as a ROM too big for the cart. A `*` after
-the size marks a ROM that runs partly from flash (see below). With 48 rows a panel
-below the list describes the selected file: exact size, type and bank count, and CRC32.
+ROM. Entries are dimmed when they cannot run, such as a ROM too big for the cart, or a Master System game
+the VDP can't show. A `*` after the size marks a ROM that runs partly from flash (see below). With 48
+rows a panel below the list describes the selected file: exact size, type and bank count, and CRC32.
 
 The title bar shows a USB symbol while a PC is connected. The button on the cart restarts it and
 returns to the same folder and entry. That position is kept through a reset, not through power off.
 
-While a game over 64K runs the drive reads as empty, because the game then owns the memory the
-filesystem needs. It returns with the menu.
+While a game runs the drive reads as empty, because the game then owns the memory the filesystem needs.
+It returns with the menu.
 
 ## Settings: SD1000.CFG
 
@@ -106,7 +111,7 @@ the next time the menu starts.
     columns=40          40 column menu, even on an F18A or PICO9918
     rows=24             80x24 on a PICO9918 that could show 80x48
     title=off           no title screen
-    extensions=off      list names without .sg, .sc, .rom, .bin
+    extensions=off      list names without .sg, .sc, .rom, .bin, .sms
     big_roms=off        do not run Sega mapper ROMs over 192K (see below)
     key1=Games/x.sg     the 1 key starts that ROM; key0 to key9 are available
 
@@ -119,14 +124,15 @@ ROM as soon as the cart is up. Lines that are not settings are ignored, so `#` c
 The method is from [mvancopp1's fork](https://github.com/mvancopp1/PiCOLECO) of PiCOLECO.
 
 On unless `big_roms=off` is set. ROMs up to 192K run entirely from the Pico's memory. A bigger Sega
-mapper ROM, up to 1M, has its first 176K (11 pages) in memory and the rest read from the flash chip
-while it runs, with the flash chip at 120 MHz, faster than the firmware otherwise runs it.
+mapper ROM, up to 1M, has 176K of it (11 pages) in memory, the first ones in a `.sg` ROM, and the rest
+read from the flash chip while it runs, with the flash chip at 120 MHz, faster than the firmware
+otherwise runs it.
 
 There is a limit that comes from the console: the SC-3000 and SG-1000 give a cartridge no wait states,
 and a flash read is too slow for the Z80's opcode fetches. **A page read from flash can hold data
 (graphics, sound, levels) but not code that runs from it.** Most big ROMs keep their code in the low
 pages and switch the upper ones in for data, and those work. One that runs code from a page above the
-first 11 will crash.
+first 11 will crash. (For `.sms` files the cart chooses the pages, see below.)
 
 ### Master System ROMs
 
@@ -157,6 +163,7 @@ loads a game. The file on the cart is not changed.
 `pip install pyserial`, and finds the port by itself.
 
     sd1000.py run game.sg             upload into the cart's RAM and start it (up to 192K; nothing is stored)
+    sd1000.py run game.sms --mapper sms   the same for a Master System ROM (up to 176K)
     sd1000.py launch NAME             start a ROM stored on the cart
     sd1000.py reset                   restart the running game, or the menu
     sd1000.py menu                    back to the menu
