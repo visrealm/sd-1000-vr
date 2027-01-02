@@ -35,12 +35,12 @@ The cart (photo from the original project)
   changes the files. 80x48 text on a PICO9918, 80x24 on an F18A, 40x24 on a TMS9918A/9928A.
 * **Sega mapper ROMs**: up to 192K straight from the Pico's memory, and up to 1M partly from flash
   (see below).
-* **Master System games** (`.sms`), on a console with a PICO9918 set to be a Master System's VDP. The
+* **Master System games** (`.sms`), on a console with a PICO9918 whose Base VDP is set to `SMS`. The
   cart has the RAM, the mapper and the V counter they need, and the menu says what is missing if the VDP
   can't show them. See [Master System ROMs](#master-system-roms).
 * **Settings** in a text file on the cart, including keys that start a ROM directly.
 * **PICO9918 aware**: the menu resets a PICO9918 to its configured state, and locks it again before a
-  game starts, so every game sees the VDP as the PICO9918 is configured (a V9938 or Master System base
+  game starts, so every game sees the VDP as the PICO9918 is configured (a V9938 or `SMS` base
   included).
 
 ## Hardware
@@ -139,7 +139,7 @@ first 11 will crash. (For `.sms` files the cart chooses the pages, see below.)
 A file ending in `.sms` runs with the Master System's 8K of RAM, its mapper, and its V counter (port
 `$7E`), which the cart answers itself. The picture is up to the VDP: nearly every Master System game
 needs Mode 4, which a TMS9918A or F18A does not have. A PICO9918 has it from firmware v2.0 (in
-pre-release as this is written), with the Master System chosen as its base VDP. Games that lean on
+pre-release as this is written), with `Base VDP` set to `SMS` in its configurator. Games that lean on
 interrupts, such as OutRun, run slowly if it lacks the `/INT` fix of v1.3.2, as v2.0.0 alpha 3 does.
 
 The menu checks for that: with any other VDP, older firmware or another base VDP, `.sms` files are dimmed,
