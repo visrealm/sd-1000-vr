@@ -1238,14 +1238,14 @@ static void map_ram_clear(void) {
 	else memset(MAP_RAM, 0, MAP_RAM_MASK + 1);
 }
 
-// ROM[] holds the first min(size, n_ram pages) of a mapper ROM in file order,
-// as on PiCOLECO-VR: set the pages up. Pages from n_ram up are described by
-// flash_tbl (see cart_launch).
-static void mapper_setup(uint32_t size, uint32_t n_ram, uintptr_t *flash_tbl) {
+// Set up the pages of a mapper ROM. place: where each one is, n_ram of them in ROM[] and the
+// rest described by flash_tbl (see cart_launch). 0: they are in file order.
+static void mapper_setup(uint32_t size, uint32_t n_ram, uintptr_t *flash_tbl, const uint8_t *place) {
 	uint32_t pages = map_sms ? 2 : 4, have = (size + PAGE - 1) / PAGE;
 	while (pages < have) pages <<= 1;
 	for (uint32_t i = 0; i < MAX_PAGES; i++) {
 		uint32_t p = i < have ? i : i % have;
+		if (place) p = place[p];
 		if (p < n_ram) map_page[i] = (uintptr_t)(ROM + p * PAGE);
 		else map_page[i] = (uintptr_t)(flash_tbl + (p - n_ram) * 32) | 1;
 	}
@@ -1281,7 +1281,7 @@ int cart_usb_start(int size, int mapper) {
 	map_sms = mapper == 1;
 	if (map_sms) { vcount_start(); sms_patch(ROM, size); }
 	romsize = size;
-	if (size > FLAT_SIZE || map_sms) mapper_setup(size, ROM_SIZE / PAGE, 0);
+	if (size > FLAT_SIZE || map_sms) mapper_setup(size, ROM_SIZE / PAGE, 0, 0);
 	else { map_mask = 0; rom_mapper = 0; }
 	cart_state = CART_GAME;
 	return cart_unpark() ? 0 : 1;
@@ -1337,6 +1337,34 @@ static void big_wait(void) {
 		cart_unpark();
 	}
 }
+// The page of the file at 'off', or what there is of it
+static bool read_page(FIL *fil, uint32_t off, uint8_t *to, UINT *got) {
+	uint32_t n = f_size(fil) - off < PAGE ? f_size(fil) - off : PAGE;
+	return f_lseek(fil, off) == FR_OK && f_read(fil, to, n, got) == FR_OK && *got == n;
+}
+
+// Only pages in RAM can run code. The first n_ram are there to start with: swap in later ones
+// that look like code for those which look the least like it, but never the first two, which
+// are where a game starts. Uses ROM[] to read them.
+#define KEEP_PAGES  2
+static bool code_pages(FIL *fil, uint32_t have, uint32_t n_ram, uint8_t *place) {
+	uint8_t code[MAX_PAGES];
+	UINT got;
+	for (uint32_t p = 0; p < have; p++) {
+		if (!read_page(fil, p * PAGE, ROM, &got)) return false;
+		int c = sms_code(ROM, got);
+		code[p] = c < 255 ? c : 255;
+	}
+	while (1) {
+		uint32_t in = have, out = have;
+		for (uint32_t p = KEEP_PAGES; p < have; p++) {
+			if (place[p] < n_ram) { if (out == have || code[p] <= code[out]) out = p; }
+			else if (p >= n_ram && (in == have || code[p] > code[in])) in = p;
+		}
+		if (in == have || code[in] < SMS_CODE || code[in] <= code[out]) return true;
+		uint8_t t = place[in]; place[in] = place[out]; place[out] = t;
+	}
+}
 
 // Start a ROM stored on the cart.
 // <0: error (the console is left in the menu), 0 ok, 1 started but not seen restarting
@@ -1370,13 +1398,17 @@ int cart_launch(const char *name) {
 		rom_mapper = 0;
 	} else {
 		uint32_t n_ram = ram_pages(size), have = (size + PAGE - 1) / PAGE;
-		uint32_t in_ram = n_ram * PAGE < size ? n_ram * PAGE : size;
+		uint8_t place[MAX_PAGES];
 		uintptr_t *tbl = (uintptr_t *)(ROM + ROM_SIZE - (have - n_ram) * 32 * sizeof(uintptr_t));
+		for (uint32_t p = 0; p < have; p++) place[p] = p;
+		if (map_sms && have > n_ram && !code_pages(&fil, have, n_ram, place)) goto closefile;
 		memset(ROM, 0, ROM_SIZE);
-		if (f_read(&fil, ROM, in_ram, &br) != FR_OK || br != in_ram) goto closefile;
+		for (uint32_t p = 0; p < have; p++)
+			if (place[p] < n_ram && !read_page(&fil, p * PAGE, ROM + place[p] * PAGE, &br)) goto closefile;
 		uint8_t *spare = SMS_RAM + SMS_RAM_MASK + 1;            // up to tbl: for patched copies of sectors
-		if (map_sms) sms_patch(ROM, in_ram);
-		for (uint32_t off = n_ram * PAGE; off < have * PAGE; off += 512) {
+		if (map_sms) sms_patch(ROM, n_ram * PAGE);
+		for (uint32_t off = 0; off < have * PAGE; off += 512) {
+			if (place[off / PAGE] < n_ram) continue;
 			const uint8_t *at = ROM;                            // past the end of the file
 			unsigned char b;
 			if (off < size) {
@@ -1391,9 +1423,9 @@ int cart_launch(const char *name) {
 				if (patched) { at = spare; spare += 512; }
 				else at += XIP_NOCACHE_NOALLOC_BASE - XIP_BASE; // read past the XIP cache
 			}
-			tbl[(off - n_ram * PAGE) >> 9] = (uintptr_t)at;
+			tbl[(place[off / PAGE] - n_ram) * 32 + off % PAGE / 512] = (uintptr_t)at;
 		}
-		mapper_setup(size, n_ram, tbl);
+		mapper_setup(size, n_ram, tbl, place);
 	}
 	f_close(&fil);
 	f_mount(0, "", 1);
