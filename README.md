@@ -138,9 +138,8 @@ first 11 will crash. (For `.sms` files the cart chooses the pages, see below.)
 
 A file ending in `.sms` runs with the Master System's 8K of RAM, its mapper, and its V counter (port
 `$7E`), which the cart answers itself. The picture is up to the VDP: nearly every Master System game
-needs Mode 4, which a TMS9918A or F18A does not have. A PICO9918 has it from firmware v2.0 (in
-pre-release as this is written), with `Base VDP` set to `SMS` in its configurator. Games that lean on
-interrupts, such as OutRun, run slowly if it lacks the `/INT` fix of v1.3.2, as v2.0.0 alpha 3 does.
+needs Mode 4, which a TMS9918A or F18A does not have. A PICO9918 has it from firmware
+v2.0.0a4, with `Base VDP` set to `SMS` in its configurator.
 
 The menu checks for that: with any other VDP, older firmware or another base VDP, `.sms` files are dimmed,
 and starting one says what is missing. It can be run anyway, as a few games use only TMS9918A modes.
